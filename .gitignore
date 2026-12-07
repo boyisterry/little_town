@@ -1,0 +1,25 @@
+# Dependencies and generated builds
+node_modules/
+/dist/
+/.vite/
+/coverage/
+
+# Playwright and local simulation artifacts
+/.playwright-cli/
+/.playwright-mcp/
+/playwright-report/
+/test-results/
+/output/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+/.idea/
+*.swp
