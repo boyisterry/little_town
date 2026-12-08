@@ -388,21 +388,34 @@ function takeBatches(stock, amount, time, preferred = 'grain', accepts = retailR
   return taken
 }
 
-function driverCanWork(person) {
-  return person.age >= 18 && person.age < 65 && !person.siteTask && !['freight_hub', 'medical_store'].includes(person.work)
-    && /货运司机|采购员/.test(person.role)
+export function foodSupplyAlert(state) {
+  const { food } = state.urban
+  return food.shortageDays >= 3 || (food.recentFulfillment ?? 1) < 0.89
+}
+
+function driverCanWork(state, person) {
+  if (person.age < 18 || person.age >= 60 || person.kind !== 'worker' || person.siteTask
+    || state.urban.industry.claims[person.id]) return false
+  if (person.work === 'medical_store') return false
+  if (person.work === 'freight_hub') {
+    return (state.urban.food.shortageDays >= 2 || foodSupplyAlert(state))
+      && (person.career.skills?.driving ?? 0) >= 18 && /货运司机/.test(person.role)
+  }
+  return /货运司机|采购员/.test(person.role)
 }
 
 const cargoFilter = { retail: retailReady, grain: feedGrains, raw: rawAnimal, feed: feedOnly }
+const directGrowers = Object.keys(foodProducers).filter(id => !foodProducers[id].feed)
 const farmRoutes = Object.entries(foodProducers).flatMap(([from, spec]) => spec.feed
   ? [{ from, to: from === 'fishery_river' ? processor : southProcessor, kind: 'raw' }, { from: mill, to: from, kind: 'feed' }]
   : foodWarehouses.map(to => ({ from, to, kind: 'retail' })))
 const coldRoutes = [...farmRoutes, { from: farm, to: mill, kind: 'grain' }, { from: mill, to: 'wool_ranch', kind: 'feed' },
   ...foodWarehouses.flatMap(to => [processor, southProcessor].map(from => ({ from, to, kind: 'retail' })))]
 
-function shipments(state, time) {
+function shipments(state, time, retailStaff) {
   if (time % DAY < 330 || time % DAY > 1200) return []
   const { food, assets } = state.urban
+  const alert = foodSupplyAlert(state)
   const claims = Object.values(food.claims)
   if (claims.length >= fleet.length) return []
   const stocks = new Map()
@@ -422,12 +435,19 @@ function shipments(state, time) {
     const counted = kind === 'retail' ? stock(to) : stock(to, kind)
     const units = Math.min(kind === 'feed' ? 48 : batchSize, stock(from, kind) - count, target - counted - waiting(to), storeSize(to, state) - stock(to) - waiting(to))
     if (units < (kind === 'retail' ? minimumLoad : 6)) return
-    listed.push({ from, to, kind, units, priority, loading })
+    const market = kind === 'retail' && places[to].service === 'market'
+    const guaranteed = alert && market && counted + waiting(to) < target * 0.45
+    const payable = wholesaleCapacity(state, from, to, 'food', units, undefined, true, guaranteed)
+    const consignment = market && counted + payable < target * 0.45
+    const order = consignment ? units : payable
+    if (order < (kind === 'retail' ? minimumLoad : 6)) return
+    listed.push({ from, to, kind, units: order, priority, loading, guaranteed })
   }
+  const needsFeed = stock(mill, 'feed') < 18
   for (const { from, to, kind } of coldRoutes) {
     const incoming = waiting(to)
-    if (kind === 'feed') add(from, to, kind, 143 - stock(to, 'feed') * 1.55 - incoming * 0.83)
-    else if (kind === 'grain') add(from, to, kind, 119 - stock(to, 'grain') * 0.59 - incoming * 0.42)
+    if (kind === 'feed') add(from, to, kind, (to === 'wool_ranch' ? 127 : 162) - stock(to, 'feed') * 1.55 - incoming * 0.83)
+    else if (kind === 'grain') add(from, to, kind, (needsFeed ? 163 : 119) - stock(to, 'grain') * 0.59 - incoming * 0.42)
     else if (kind === 'raw') add(from, to, kind, 121 + Math.min(23, stock(from, 'raw') * 0.24) - stock(to, 'raw') * 0.31 - incoming * 0.27)
     else if (stock(to) + incoming < storeSize(to, state) * 0.77) {
       const perishable = Number(from !== farm) * 14
@@ -435,22 +455,27 @@ function shipments(state, time) {
     }
   }
   for (const place of foodRetailers) {
+    if (retailStaff && !retailStaff.has(place.id)) continue
     if (place.service === 'meal' && (assets[place.id].condition < 30
       || availableUtility(state, 'power', place.id) < 0.025 || availableUtility(state, 'water', place.id) < 0.025)) continue
     const load = (stock(place.id) + waiting(place.id)) / storeSize(place.id, state)
     if (load >= 0.69) continue
-    for (const warehouse of foodWarehouses) add(warehouse, place.id, 'retail', 114 - load * 83 + (place.service === 'market' ? 49 : 14)
+    const market = place.service === 'market'
+    const urgent = alert && market ? Math.max(0, 0.46 - load) * 180 : 0
+    for (const warehouse of foodWarehouses) add(warehouse, place.id, 'retail', 114 - load * 83 + (market ? 49 : 14) + urgent
       - Math.hypot(places[warehouse].x - place.x, places[warehouse].z - place.z) * 0.12)
-    if (place.produceMarket && food.shortageDays >= 3 && load < 0.20) {
-      const growers = ['farm_north', 'greenhouse_north', 'orchard_west']
-      for (const grower of growers) add(grower, place.id, 'retail', 155 - load * 60)
+    if (market && alert && load < 0.46) {
+      for (const grower of directGrowers) {
+        const distance = Math.hypot(places[grower].x - place.x, places[grower].z - place.z)
+        add(grower, place.id, 'retail', 145 - load * 82 + urgent - distance * 0.12)
+      }
     }
   }
   return listed
 }
 
 export function foodDeliveryOffers(state, person, time = state.time) {
-  if (!driverCanWork(person) || state.urban.food.claims[person.id] || person.medicalLeaveDay > Math.floor(time / DAY)) return []
+  if (!driverCanWork(state, person) || state.urban.food.claims[person.id] || person.medicalLeaveDay > Math.floor(time / DAY)) return []
   return shipments(state, time).sort((a, b) => {
     const penalty = route => Math.hypot(places[route.from].x - person.x, places[route.from].z - person.z) * 0.16
     return b.priority - a.priority + penalty(a) - penalty(b)
@@ -461,9 +486,9 @@ export function foodDeliveryOffers(state, person, time = state.time) {
   }))
 }
 
-export function claimFoodDelivery(state, person, option, time = state.time) {
-  if (!driverCanWork(person) || state.urban.food.claims[person.id]) return null
-  const route = shipments(state, time).find(item => item.from === option.destination && item.to === option.foodTo)
+export function claimFoodDelivery(state, person, option, time = state.time, retailStaff) {
+  if (!driverCanWork(state, person) || state.urban.food.claims[person.id] || person.medicalLeaveDay > Math.floor(time / DAY)) return null
+  const route = shipments(state, time, retailStaff).find(item => item.from === option.destination && item.to === option.foodTo)
   if (!route) return null
   const used = new Set(Object.values(state.urban.food.claims).map(item => item.truck))
   const claim = { ...route, truck: fleet.find(id => !used.has(id)), cargo: null, time: state.time }
@@ -496,7 +521,8 @@ export function deliverFood(context, person, summarized = false) {
   if (expired > tiny) inspect(state, 'arrival', { place: claim.to, item: 'food', units: expired, person, passed: false,
     reason: '超过保质时间，分流为废物', sources: [claim.from] })
   const accepts = cargoFilter[claim.kind] ?? retailReady
-  const quoted = wholesaleCapacity(state, claim.from, claim.to, 'food', Math.min(room, unitsOf(claim.cargo, state.time)))
+  const quoted = wholesaleCapacity(state, claim.from, claim.to, 'food', Math.min(room, unitsOf(claim.cargo, state.time)),
+    undefined, false, claim.guaranteed)
   const prepaid = takeBatches(claim.cargo, quoted, state.time, 'grain', accepts)
   const paidUnits = unitsOf(prepaid, state.time)
   const localMarket = claim.kind === 'retail' && places[claim.to].service === 'market'
@@ -523,6 +549,9 @@ export function deliverFood(context, person, summarized = false) {
     for (const [group, volume] of Object.entries(receipt.goods)) {
       if (volume > tiny) food.retailDelivered[group] = (food.retailDelivered[group] ?? 0) + volume
     }
+  }
+  if (localMarket && directGrowers.includes(claim.from)) {
+    food.directToMarket = (food.directToMarket ?? 0) + units
   }
   food.receipts.unshift(receipt)
   if (food.receipts.length > 36) food.receipts.pop()
@@ -551,24 +580,25 @@ function discardCargo(state, claim) {
   addFoodWaste(state, claim.to, discarded)
 }
 
-export function runDailyFoodFreight(context, workers, budgets, distance, time, rounds = 2) {
+export function runDailyFoodFreight(context, workers, budgets, distance, time, rounds = 2, positions = new Map(), retailStaff) {
   const { state } = context
-  const drivers = workers.filter(driverCanWork).sort((a, b) =>
+  const drivers = workers.filter(person => driverCanWork(state, person)).sort((a, b) =>
     Number(b.work === depot) - Number(a.work === depot) || b.traits.ambition - a.traits.ambition)
   for (let round = 0; round < rounds; round++) {
     let any = false
     for (const person of drivers) {
       const available = budgets.get(person.id) ?? 0
       if (available < 37) continue
-      const option = foodDeliveryOffers(state, person, time)[0]
-      if (!option) continue
-      const spent = 25 + distance(person.home, option.destination) / 2.35
-        + distance(option.destination, option.foodTo) / (4.15 * state.urban.weather.speed)
-      if (spent > available) continue
-      if (!claimFoodDelivery(state, person, option, time)) continue
+      const origin = positions.get(person.id) ?? person.home
+      const [choice] = shipments(state, time, retailStaff).map(route => ({ route,
+        travel: 25 + distance(origin, route.from) / 2.35 + distance(route.from, route.to) / (4.15 * state.urban.weather.speed),
+      })).filter(item => item.travel <= available)
+        .sort((a, b) => b.route.priority - a.route.priority - (b.travel - a.travel) * 0.24)
+      if (!choice || !claimFoodDelivery(state, person, { destination: choice.route.from, foodTo: choice.route.to }, time, retailStaff)) continue
       if (loadFood(state, person, true) && deliverFood(context, person, true)) {
-        budgets.set(person.id, available - spent)
-        person.workAttendance += spent
+        budgets.set(person.id, available - choice.travel)
+        positions.set(person.id, choice.route.to)
+        person.workAttendance += choice.travel
         any = true
       }
       cancelFoodDelivery(state, person)
@@ -757,7 +787,10 @@ export function closeFoodDay(state) {
     homeCooked: food.homeCooked, homeFresh: food.homeFresh, packedLunch: food.packedLunch ?? 0, dineOut: food.dineOut, marketBaskets: food.marketBaskets }
   food.lastDay = Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value - (food.day?.[key] ?? 0)]))
   food.lastDay.time = state.time
-  food.shortageDays = food.day && food.lastDay.meals < foodDemand(state) * 0.84 ? (food.shortageDays ?? 0) + 1 : 0
+  const demand = foodDemand(state)
+  const fulfillment = demand > 0 ? Math.min(1, food.lastDay.meals / demand) : 1
+  if (food.day) food.recentFulfillment = (food.recentFulfillment ?? 1) * 0.88 + fulfillment * 0.12
+  food.shortageDays = food.day && fulfillment < 0.84 ? (food.shortageDays ?? 0) + 1 : 0
   food.day = totals
 }
 

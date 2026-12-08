@@ -1,12 +1,16 @@
 import { places, districts, residents as legacyResidents } from './world-data.js'
-import { DAY_MINUTES, YEAR_DAYS, INITIAL_POPULATION, dailyChance, deathRisks } from './demographic-rates.js'
-import { payTaxedIncome, preserveWageClaims } from './town-finance.js'
+import { DAY_MINUTES, YEAR_DAYS, INITIAL_POPULATION, RETIREMENT_AGE, dailyChance, deathRisks } from './demographic-rates.js'
+import { payFamilySupport, payTaxedIncome } from './town-finance.js'
 import { rolesAt, staffingFloor, continuityStaff, harborRoles } from './occupations.js'
 import { harborId } from './port-data.js'
 import { escortAge } from './family-care.js'
 import { advanceDevelopment, adultPathDecision, adultPathNames, growthEvent,
   recordGuardianLoss, seededUnit } from './resident-development.js'
-import { beginVocational, executeCareerAction, initCareer, marketPostings, recognizeWork, shareForHousing, vocationalAvailable } from './career-market.js'
+import { beginVocational, enforceRetirement, executeCareerAction, initCareer, marketPostings, recognizeWork, shareForHousing, vocationalAvailable } from './career-market.js'
+import { familyBirthChance, familyCareCapacity, familyHousingOpportunity, familyOutlook, reviewFamilyPlans,
+  settleFamilyGrants, settleNurseryEnrollment, updatePopulationPolicy } from './population-policy.js'
+import { conceptionMinAge, conceptionAgeLimit, fertilityReport, observeExpectedBirth, observeFertilityDay,
+  observeLiveBirth, observeWomanDay, pregnancyDays } from './fertility.js'
 
 const venues = Object.values(places)
 const initialHomes = venues.filter(place => place.beds && !place.planned)
@@ -41,7 +45,7 @@ export function randomSource(seed) {
 }
 
 export function stageOf(age) {
-  return age < 6 ? 'child' : age < 18 ? 'student' : age < 60 ? 'adult' : 'retired'
+  return age < 6 ? 'child' : age < 18 ? 'student' : age < RETIREMENT_AGE ? 'adult' : 'retired'
 }
 
 export const stageNames = { child: '幼儿', student: '在学年龄', adult: '成年人', retired: '长者' }
@@ -342,11 +346,38 @@ export function seedOpeningStaff(context) {
 
 const harborCrew = state => state.residents.filter(person => person.work === harborId && person.kind === 'worker' && person.age < 60)
 
+function retireIfDue(context, person, load, settleShift = false) {
+  if (person.age < RETIREMENT_AGE || person.kind === 'retired' && !person.work) return false
+  const former = person.work
+  if (settleShift && former && person.workAttendance >= 48 && ['worker', 'owner'].includes(person.kind)) {
+    settlementCareer(person, context, true, Math.floor(context.state.time / DAY_MINUTES))
+  }
+  if (former && load) load[former] = Math.max(0, (load[former] ?? 0) - 1)
+  return enforceRetirement(context, person)
+}
+
+export function retireBeforeDailyShifts(context) {
+  const { state } = context
+  const day = Math.floor(state.time / DAY_MINUTES)
+  for (const person of state.residents) {
+    if (person.age < RETIREMENT_AGE - 1 || person.kind === 'retired' && !person.work) continue
+    if (day - person.birthDay < RETIREMENT_AGE * YEAR_DAYS) continue
+    if (person.age < RETIREMENT_AGE) {
+      person.age = RETIREMENT_AGE
+      advanceDevelopment(person, state.time)
+    }
+    retireIfDue(context, person)
+  }
+}
+
 function lifeAgeTransition(person, context, load) {
   const { state, random, milestone } = context
   const previous = person.age
   person.age = Math.floor((Math.floor(state.time / DAY_MINUTES) - person.birthDay) / YEAR_DAYS)
-  if (person.age === previous) return
+  if (person.age === previous) {
+    retireIfDue(context, person, load, true)
+    return
+  }
   const transition = advanceDevelopment(person, state.time)
   if (transition && person.age === 3 && !person.interests.length) {
     const hobbies = ['阅读', '绘画', '手作', '音乐', '运动', '自然']
@@ -378,15 +409,7 @@ function lifeAgeTransition(person, context, load) {
     person.development.program.leftAt = state.time
     Object.assign(person, { work: null, kind: 'adult', role: '待业居民' })
     milestone(person, '离开职业工坊', '本次进修期限已结束，保留实际学习记录，重新安排工作或培训。')
-  } else if (person.age === 60 && person.kind !== 'owner') {
-    preserveWageClaims(state, person)
-    if (person.work) load[person.work] = Math.max(0, (load[person.work] ?? 0) - 1)
-    Object.assign(person, { work: null, kind: 'retired', role: '退休居民' })
-    person.career.contract = null
-    person.career.change = null
-    person.hair = '#c4b9ae'
-    milestone(person, '退休', '结束固定班次，开始安排自己的退休生活。')
-  }
+  } else retireIfDue(context, person, load, true)
 }
 
 const vocationalCampus = 'south_school'
@@ -440,7 +463,7 @@ function householdBond(a, b, context, load) {
   state.demography.marriages += 1
 }
 
-function newChild(parent, context, day, load) {
+function newChild(parent, context, day, load, fertilityDay) {
   const { state, random, lookup, add, milestone } = context
   const partner = lookup(parent.pregnancy.partnerId)
   const id = `r${state.demography.nextResident++}`
@@ -461,25 +484,55 @@ function newChild(parent, context, day, load) {
   parent.pregnancy = null
   load[child.home] = (load[child.home] ?? 0) + 1
   state.demography.births += 1
+  observeLiveBirth(fertilityDay, parent.age)
   milestone(child, '出生', `${child.name}出生在${places[child.home].name}的家庭。`, [child.id, ...child.parents])
 }
 
-function evaluateFamily(person, context, day, homes) {
+function moveFamily(person, partner, children, context, homes, services) {
+  const { state, lookup, milestone } = context
+  const oldHomes = new Set([person.home, partner.home])
+  const dependents = [...children].map(lookup).filter(child => child?.age < 18 && oldHomes.has(child.home))
+  const household = [person, partner, ...dependents]
+  if (!state.era && household.some(member => member.trip || member.location !== member.home || member.mode !== 'idle')) return false
+  const target = familyHousingOpportunity(context, person, partner, household, homes, services)
+  if (!target) return false
+  for (const member of household) {
+    if (member.home === target) continue
+    homes[member.home] -= 1
+    homes[target] = (homes[target] ?? 0) + 1
+    member.home = target
+    if (!state.era && member.age < escortAge) {
+      member.schoolCare = { phase: 'stranded', note: '搬家后由监护人接往新居', claim: null }
+      member.activityUntil = state.time
+    }
+  }
+  person.career.familyMoveAt = partner.career.familyMoveAt = state.time
+  state.urban.populationPolicy.moves++
+  if (state.urban.populationPolicy.recovery && person.career.savings + partner.career.savings < 62) {
+    payFamilySupport(state, person, 3.2, '家庭安居补助', partner, target)
+  }
+  milestone(person, '家庭安居', `家庭搬到通过住房验收的${places[target].name}。`, household.map(member => member.id))
+  return true
+}
+
+function evaluateFamily(person, context, day, homes, services, fertilityDay) {
   const { random, lookup, state } = context
   if (person.pregnancy) {
-    if (person.pregnancy.dueDay <= day) newChild(person, context, day, homes)
+    if (person.pregnancy.dueDay <= day) newChild(person, context, day, homes, fertilityDay)
     return
   }
-  if (person.sex !== '女' || person.age < 20 || person.age >= 45 || day - person.lastChildDay < 650) return
+  if (person.sex !== '女' || person.age < conceptionMinAge || person.age >= conceptionAgeLimit || day - person.lastChildDay < 650) return
   const partner = lookup(person.partnerId)
-  if (!partner || day - person.marriedDay < 170 || person.traits.family < 0.16 || partner.traits.family < 0.16) return
-  const familyIntent = (person.traits.family + partner.traits.family) / 2
-  const typical = person.age < 25 ? 0.16 : person.age < 30 ? 0.31 : person.age < 35 ? 0.24 : person.age < 40 ? 0.12 : 0.036
-  const room = homes[person.home] < state.urban.assets[person.home].capacity ? 1 : 0.65
-  const stability = (person.work || partner.work ? 1 : 0.64) * (person.mood.stress > 72 ? 0.58 : 1)
-  const discussed = person.commitments?.family > state.time || partner.commitments?.family > state.time
-  const hazard = typical * familyIntent * room * stability * Math.pow(0.58, person.children.length) * (discussed ? 1.32 : 1)
-  if (random() < dailyChance(hazard)) person.pregnancy = { dueDay: day + 270, partnerId: partner.id }
+  if (!partner || partner.partnerId !== person.id || day - person.marriedDay < 170) return
+  const children = new Set([...person.children, ...partner.children])
+  let outlook = familyOutlook(context, person, partner, homes, services)
+  if (reviewFamilyPlans(person, partner, outlook, children.size, state.time) && moveFamily(person, partner, children, context, homes, services)) {
+    outlook = familyOutlook(context, person, partner, homes, services)
+  }
+  const probability = familyBirthChance(person, partner, outlook)
+  const dueDay = day + pregnancyDays
+  observeExpectedBirth(state.demography, person, dueDay, probability)
+  if (random() < probability) person.pregnancy = { dueDay, partnerId: partner.id }
 }
 
 function riskEnvironment(person, state, summarized) {
@@ -659,7 +712,7 @@ function settlementCareer(person, context, activeWork, day) {
 }
 
 export function settlePopulation(context, summarized) {
-  const { state, random, add, milestone } = context
+  const { state } = context
   const day = Math.floor(state.time / DAY_MINUTES)
   const jobs = {}
   const homes = {}
@@ -667,6 +720,9 @@ export function settlePopulation(context, summarized) {
     if (resident.work && resident.kind !== 'student' && resident.kind !== 'child') jobs[resident.work] = (jobs[resident.work] ?? 0) + 1
     homes[resident.home] = (homes[resident.home] ?? 0) + 1
   }
+  updatePopulationPolicy(state, homes)
+  const services = familyCareCapacity(context)
+  const fertilityDay = observeFertilityDay(state.demography, day)
   for (const resident of state.residents.slice()) {
     const previousWork = resident.work
     const previousKind = resident.kind
@@ -675,10 +731,10 @@ export function settlePopulation(context, summarized) {
       homes[resident.home] -= 1
       continue
     }
+    observeWomanDay(fertilityDay, resident)
     const onLeave = resident.medicalLeaveDay > day
     const work = !onLeave && resident.work === previousWork && resident.kind === previousKind && resident.workAttendance >= 48
     settlementCareer(resident, context, work, day)
-    evaluateFamily(resident, context, day, homes)
     const injury = Math.max(0, resident.exposure.injury * 0.62)
     resident.exposure = { road: 0, outside: 0, injury,
       incidentTitle: injury >= 8 ? resident.exposure.incidentTitle : undefined,
@@ -686,22 +742,12 @@ export function settlePopulation(context, summarized) {
     }
     resident.workAttendance = 0
   }
-  if (day % 7 === 0) mixNeighborhood(context, homes)
-  if (day % 9 === 0 && random() < 0.19) {
-    const freeHomes = venues.filter(place => place.beds && state.urban.assets[place.id].active
-      && (homes[place.id] ?? 0) < state.urban.assets[place.id].capacity - 1)
-    const home = choose(freeHomes, random)
-    if (!home) return
-    const age = 22 + Math.floor(random() * 28)
-    const person = profileFor(`r${state.demography.nextResident++}`, nameFor(random), age, random() < 0.5 ? '女' : '男', random,
-      day - age * YEAR_DAYS - Math.floor(random() * YEAR_DAYS))
-    person.home = home.id
-    if (venues.some(place => state.urban.assets[place.id]?.active && place.jobs > (jobs[place.id] ?? 0))) {
-      const added = add(person, true)
-      milestone(added, '迁入', `搬进${home.name}，准备向镇上的单位投递。`)
-      state.demography.arrivals += 1
-    }
+  if (day % 7 === 0) {
+    settleNurseryEnrollment(context, services)
+    settleFamilyGrants(context, services)
+    mixNeighborhood(context, homes)
   }
+  for (const resident of state.residents.slice()) evaluateFamily(resident, context, day, homes, services, fertilityDay)
 }
 
 export function populationReport(state) {
@@ -729,7 +775,8 @@ export function populationReport(state) {
     districtIndex[place.district].positions += place.jobs ?? 0
   }
   const total = state.residents.length
+  const { births, deaths, marriages, arrivals, accidentalDeaths } = state.demography
   return { total, women, men: total - women, married, meanAge: total ? sum / total : 0, bands, byDistrict, roles, moods,
-    births: state.demography.births, deaths: state.demography.deaths, marriages: state.demography.marriages, arrivals: state.demography.arrivals,
-    accidentalDeaths: state.demography.accidentalDeaths, original: INITIAL_POPULATION }
+    births, deaths, marriages, arrivals, accidentalDeaths, naturalChange: births - deaths, original: INITIAL_POPULATION,
+    fertility: fertilityReport(state.demography) }
 }

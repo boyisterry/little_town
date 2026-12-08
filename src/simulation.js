@@ -1,17 +1,18 @@
 import { busRoute, closestStop, parkingBays, parkTrails, places, routeBetween, segmentAt } from './world-data.js';
-import { DAY_MINUTES as DAY, INITIAL_POPULATION, YEAR_DAYS } from './demographic-rates.js';
-import { deepen, lifeState, noteLife, populationReport, randomSource, seedOpeningStaff, seedPopulation, seedRelations, setMood, settlePopulation, updateMood } from './population.js';
-import { addRepairLabor, announceIncident, canRepairIncident, changeWeather, civicDay, civicTick, commission, createUrban, creditPlanning,
+import { DAY_MINUTES as DAY, INITIAL_POPULATION, RETIREMENT_AGE, YEAR_DAYS } from './demographic-rates.js';
+import { deepen, lifeState, noteLife, populationReport, randomSource, retireBeforeDailyShifts, seedOpeningStaff, seedPopulation,
+  seedRelations, setMood, settlePopulation, updateMood } from './population.js';
+import { addRepairLabor, announceIncident, canTakeRepairShift, changeWeather, civicDay, civicTick, commission, createUrban, creditPlanning,
   currentEnvironment, loadRepairPart, openBusiness, operational, planningDuty, planningOffers, refreshPlanning, repairSupply, resolveCompletedIncidents } from './town-systems.js';
 import { activeProjectTask, allowedSiteTime, claimProjectTask, creditProjectWork, deliverMaterial, initProjectWork, loadMaterial,
   orderMaterial, projectOffers, projectSupplyDemand, projectTrades, releaseProjectTask, summarizeProjectDay, validProjectTask } from './project-work.js';
 import { maintainFacility, patrol, productionShift, productionSites, resources, runProduction, securityCondition } from './town-economy.js';
 import { accountHouseholds, availableUtility, drawUtility, poweredShelters, refillNetwork, utilityFault, utilityStatus, waterPoints } from './utility-network.js';
 import { bagAmount, buyFood, cancelFoodDelivery, checkFoodStorage, claimFoodDelivery, closeDietDay, closeFoodDay, collectWater, combinePantry,
-  createFoodChain, deliverFood, eatPackedLunch, foodAmount, foodDeliveryOffers, foodStockAt, foodTarget, freshAmount, freshStockAt, hasCookingSupply,
+  createFoodChain, deliverFood, eatPackedLunch, foodAmount, foodDeliveryOffers, foodStockAt, foodSupplyAlert, foodTarget, freshAmount, freshStockAt, hasCookingSupply,
   householdFoodMembers, initProvisions, loadFood, maintainHydration, mealContents, maxFoodPrice, packedAmount, packLunch, pantryAmount, pantryOwner, putFoodAway,
   putWaterAway, runDailyFoodFreight, upgradeFoodChain } from './food-chain.js';
-import { canTeach, careDuty, escortAge, guardiansOf, schoolDay } from './family-care.js';
+import { canTeach, careDuty, escortAge, guardiansOf, nurseryCapacity, schoolDay } from './family-care.js';
 import { careCapacity, careContext, careOffers, carePriority, finishCare, initHealthcare, provideCare, treatmentProgram, upkeepMedicalEquipment } from './healthcare.js';
 import { healthSites, medicalPrograms, medicalStaffCan } from './care-data.js';
 import { circulationTotal, clearDailySales, householdPurchase, settleHouseholdServices, transferEstate } from './town-finance.js';
@@ -28,7 +29,9 @@ import { addSolidWaste, buyHouseholdGood, cancelIndustry, chargeCar, claimIndust
   goods, goodsMarkets, householdGoods, industryOffers, industryStock, loadIndustry, powerTransit, runDailyIndustryFreight, sellVehicle,
   serviceCar, vehicleDealer, vehicleInStock, vehiclePrice, vehicleServicePrice } from './urban-industry.js';
 import { outsideAccount, outsideOpening } from './port-data.js';
-import { advanceLabor, createCareerPlanner, executeCareerAction, initCareer, scheduleBusinessOpening } from './career-market.js';
+import { advanceLabor, canLeadCareerTraining, createCareerPlanner, enforceRetirement, executeCareerAction, initCareer, scheduleBusinessOpening } from './career-market.js';
+import { powerPlants, storageLimits } from './urban-utilities.js';
+import { createPopulationPolicy } from './population-policy.js';
 
 const START_TIME = 515;
 const MINUTES_PER_SECOND = 2.4;
@@ -37,7 +40,7 @@ const WALK_SPEED = 1.7;
 const CAR_SPEED = 5.6;
 const BUS_CAPACITY = 20;
 const MAX_FEED = 460;
-const SAVE_VERSION = 13;
+const SAVE_VERSION = 16;
 const CONVERSATION_TURN_MINUTES = 8;
 const civicPlaces = Object.values(places).filter(place => place.service && !place.beds);
 const productionSet = new Set(productionSites);
@@ -365,7 +368,7 @@ export function createSimulation(seed = 14573, saved = null) {
       }
       moved += family.length;
       setMood(person, 8, -6, '搬进新居');
-      milestone(person, '搬家', `家人迁入${target.name}。`, family.map(member => member.id));
+      milestone(person, '搬家', `家人搬到${target.name}。`, family.map(member => member.id));
     }
   }
 
@@ -446,10 +449,14 @@ export function createSimulation(seed = 14573, saved = null) {
     return roster;
   }
 
-  function schoolStaffAt(id, except, onDuty = false) {
-    return present.get(id)?.find(person => person.id !== except && canTeach(person) && person.work === id
+  function canSupervise(person, id, except, onDuty) {
+    return person.id !== except && canTeach(person) && person.work === id
       && person.mode === 'idle' && person.location === id && person.needs.health >= 35
-      && (!onDuty || ['work', 'school-duty'].includes(person.action?.id) || person.activityKind === 'work'));
+      && (!onDuty || ['work', 'school-duty'].includes(person.action?.id) || person.activityKind === 'work');
+  }
+
+  function schoolStaffAt(id, except, onDuty = false) {
+    return present.get(id)?.find(person => canSupervise(person, id, except, onDuty));
   }
 
   function refreshCampus() {
@@ -1081,7 +1088,7 @@ export function createSimulation(seed = 14573, saved = null) {
       chance = option.odds;
       risk = '申请后由单位审核资格、空缺和预算，此处估计的是获邀概率';
     } else if (option.kind === 'career' && option.type === 'train') {
-      chance = staffedAt(option.destination, state.time, canTeach) ? 0.94 : 0.68;
+      chance = staffedAt(option.destination, state.time, person => canLeadCareerTraining(person, option)) ? 0.94 : 0.68;
       risk = '实训须有带教在岗，按实际完成的课时记账';
     } else if (option.kind === 'development' || option.watchChild) {
       chance = developmentChance(resident, option, previous, situation.development);
@@ -1458,7 +1465,7 @@ export function createSimulation(seed = 14573, saved = null) {
   function startEscort(adult, option) {
     const child = lookup(option.escortChild);
     const duty = child && schoolDuty(child, state.time);
-    if (duty?.kind !== option.escortStage || duty.place !== option.escortSchool
+    if (!canEscort(adult) || duty?.kind !== option.escortStage || duty.place !== option.escortSchool
       || !guardiansOf(child, lookup).includes(adult) || child.schoolCare?.claim || needsCampusCoverage(adult, duty)) {
       finishEscort(adult, child, option, false, '接送分工或校方情况已变化，重新安排');
       return;
@@ -1501,6 +1508,10 @@ export function createSimulation(seed = 14573, saved = null) {
       return;
     }
     const care = child.schoolCare;
+    if (care.phase !== 'walking' && !canEscort(adult)) {
+      finishEscort(adult, child, option, false, '原监护人暂时无法交接，请另一位监护人接手');
+      return;
+    }
     const school = places[option.escortSchool];
     const escortTime = { time: state.time, adultId: adult.id, name: adult.name };
     if (option.escortStage === 'meet') {
@@ -1514,7 +1525,10 @@ export function createSimulation(seed = 14573, saved = null) {
     } else if (option.escortStage === 'admit') {
       const staff = schoolStaffAt(school.id, null, true);
       const open = operational(state, school.id);
-      const full = (campusChildren.get(school.id) ?? 0) >= state.urban.assets[school.id].capacity;
+      const capacity = school.service === 'nursery'
+        ? nurseryCapacity(state, school.id, present.get(school.id)?.filter(person => canSupervise(person, school.id, null, true)).length ?? 0)
+        : state.urban.assets[school.id].capacity;
+      const full = capacity > 0 && (campusChildren.get(school.id) ?? 0) >= capacity;
       if (state.time < option.due && child.needs.health >= 51 && open && !full) {
         if (state.time < option.ready || !staff) {
           const waitUntil = Math.min(option.due, option.waitUntil ?? Math.max(option.ready, state.time) + 22);
@@ -2569,15 +2583,17 @@ export function createSimulation(seed = 14573, saved = null) {
   function dispatch(incident) {
     const types = incident.type === 'traffic' ? ['rescue', 'order', 'health', 'repair']
       : incident.type === 'power' ? ['energy', 'repair', 'energy', 'repair'] : ['water', 'water', 'repair', 'repair'];
-    const available = state.residents.filter(person => types.includes(places[person.work]?.service)
-      && (canRepairIncident(person, incident.type) || incident.type === 'traffic' && places[person.work]?.service === 'health')
-      && person.age >= 18 && person.mode === 'idle' && person.activityKind !== 'sleep' && !incident.affected.includes(person.id)
+    const eligible = person => canTakeRepairShift(state, person, incident) || incident.type === 'traffic'
+      && places[person.work]?.service === 'health' && person.age >= 18 && person.age < RETIREMENT_AGE && person.needs.health >= 38;
+    const available = state.residents.filter(person => eligible(person)
+      && person.mode === 'idle' && person.activityKind !== 'sleep' && !incident.affected.includes(person.id)
       && !incident.dispatched.includes(person.id) && person.needs.energy >= 28
       && !(person.medicalLeaveDay > dayOf(state.time)))
       .sort((a, b) => distance(a, incident) - distance(b, incident));
     const delay = communicationOnline(state) ? 2 : 14;
     for (const service of types) {
-      const index = available.findIndex(person => places[person.work]?.service === service);
+      const specialist = available.findIndex(person => places[person.work]?.service === service);
+      const index = specialist < 0 && incident.networkEdge && available.length ? 0 : specialist;
       if (index < 0) continue;
       const [person] = available.splice(index, 1);
       markIncident(person, incident, 'responder', state.time);
@@ -2755,7 +2771,7 @@ export function createSimulation(seed = 14573, saved = null) {
           resident.growthContactMinutes = (resident.growthContactMinutes ?? 0) + minutes;
         }
       }
-      if (activityKind === 'career' && action.type === 'train' && staffedAt(location, from, canTeach)) {
+      if (activityKind === 'career' && action.type === 'train' && staffedAt(location, from, person => canLeadCareerTraining(person, action))) {
         resident.servedMinutes = (resident.servedMinutes ?? 0) + minutes;
       }
       if (activityKind === 'project' && action.projectType === 'build') {
@@ -3034,18 +3050,33 @@ export function createSimulation(seed = 14573, saved = null) {
     powerTransit(state, DAY, busRoute.busCount);
     checkFoodStorage(state, DAY);
     const garageWorker = vehicleShift();
+    const powerLow = state.urban.economy.stock.power < storageLimits.reserve;
+    const waterLow = state.urban.economy.stock.water < 190;
+    const restartDuty = person => powerLow && Object.hasOwn(powerPlants, person.work)
+      || waterLow && ['river_intake', 'well_north', 'waterworks'].includes(person.work);
     const workers = state.residents.filter(person => person.work && person.needs.health >= 38
+      && (person.age < RETIREMENT_AGE || person.kind === 'student')
       && !(person.medicalLeaveDay > dayOf(state.time))
       && (person.work !== vehicleDealer || person.id === garageWorker)
-      && random() < 0.78 + person.traits.ambition * 0.18);
-    const budgets = new Map(workers.map(person => [person.id, person.work === vehicleDealer || person.career.flexible ? 200 : 310 + person.traits.ambition * 62]));
+      && (restartDuty(person) || random() < 0.78 + person.traits.ambition * 0.18));
+    const budgets = new Map(workers.map(person => {
+      const regular = 310 + person.traits.ambition * 62;
+      const scheduled = person.career.flexible ? Math.min(regular, 150 + routeDistance(person.home, person.work) / 2.2) : regular;
+      return [person.id, person.work === vehicleDealer ? 200 : scheduled];
+    }));
     const pupils = new Set(workers.filter(person => schoolDay(person, noon)));
     const escorts = scheduleSchoolDay(pupils, workers, budgets, noon);
-    for (const incident of state.urban.incidents) {
-      const candidates = workers.filter(person => (budgets.get(person.id) ?? 0) > 70 && !incident.affected.includes(person.id)
-        && canRepairIncident(person, incident.type));
+    const faults = [...state.urban.incidents].sort((a, b) => Number(Boolean(b.networkEdge)) - Number(Boolean(a.networkEdge)) || a.start - b.start);
+    const reserves = faults.some(event => event.networkEdge)
+      ? state.residents.filter(person => !budgets.has(person.id) && (person.career.skills?.utility ?? 0) >= 32 && person.kind !== 'student') : [];
+    for (const person of reserves) budgets.set(person.id, 145 + person.traits.ambition * 45);
+    for (const incident of faults) {
+      const pool = incident.networkEdge ? [...workers, ...reserves] : workers;
+      const candidates = pool.filter(person => (budgets.get(person.id) ?? 0) > 70 && canTakeRepairShift(state, person, incident));
       candidates.sort((a, b) => distance(places[a.home], incident) - distance(places[b.home], incident));
-      for (const person of candidates.slice(0, 3)) {
+      let responders = 0;
+      for (const person of candidates) {
+        if (responders >= 3 || incident.labor >= incident.goal) break;
         const load = incident.networkEdge && !incident.partsUsed && person.repairPart?.item !== (incident.type === 'pipe' ? 'pipes' : 'fixtures')
           ? repairSupply(state, incident) : null;
         if (incident.networkEdge && !incident.partsUsed && !load && person.repairPart?.item !== (incident.type === 'pipe' ? 'pipes' : 'fixtures')) continue;
@@ -3055,6 +3086,7 @@ export function createSimulation(seed = 14573, saved = null) {
         if (available <= 0 || load && !loadRepairPart(context, person, incident, load.source, true)) continue;
         const minutes = addRepairLabor(context, incident.id, person, Math.min(90, available), true);
         if (!minutes) continue;
+        responders++;
         markIncident(person, incident, 'responder', state.time);
         if (!incident.responded.includes(person.id)) incident.responded.push(person.id);
         budgets.set(person.id, available - minutes);
@@ -3063,19 +3095,24 @@ export function createSimulation(seed = 14573, saved = null) {
     resolveCompletedIncidents(context);
     for (const duty of ['survey', 'review']) {
       for (const person of workers) {
-        if (planningDuty(person) !== duty) continue;
-        const [offer] = planningOffers(state, person);
+        if (planningDuty(person, state) !== duty) continue;
+        const travel = destination => routeDistance(person.home, destination) / 2.2;
+        const [offer] = planningOffers(state, person,
+          (destination, duration) => budgets.get(person.id) - travel(destination) >= duration);
         if (!offer) continue;
-        const trip = routeDistance(person.home, offer.destination) / 2.2;
-        const available = budgets.get(person.id) - trip;
-        if (available < offer.duration) continue;
+        const available = budgets.get(person.id) - travel(offer.destination);
         const worked = creditPlanning(context, person, offer, offer.duration, true);
         if (worked) budgets.set(person.id, available - worked);
       }
     }
     const freightPositions = new Map();
+    const retailStaff = new Set(workers.filter(person => ['market', 'meal'].includes(places[person.work].service)
+      && budgets.get(person.id) - routeDistance(person.home, person.work) / 2.2 >= 45
+      && operational(state, person.work, noon)).map(person => person.work));
+    const foodDispatch = (minute, rounds) =>
+      runDailyFoodFreight(context, workers, budgets, routeDistance, dayStart + minute, rounds, freightPositions, retailStaff);
     runDailyIndustryFreight(context, workers, budgets, routeDistance, dayStart + 420, freightPositions);
-    runDailyFoodFreight(context, workers, budgets, routeDistance, dayStart + 475, 1);
+    foodDispatch(475, 1);
     summarizeProjectDay(context, workers, budgets, routeDistance, noon);
     const materialDemand = projectSupplyDemand(state);
     const produce = new Map(productionSites.map(id => [id, []]));
@@ -3092,16 +3129,18 @@ export function createSimulation(seed = 14573, saved = null) {
         runProduction(state, person, duration * 0.61, 690, materialDemand);
       }
     }
+    const foodAlert = foodSupplyAlert(state);
+    if (foodAlert) foodDispatch(710, 1);
     runDailyIndustryFreight(context, workers, budgets, routeDistance, dayStart + 720, freightPositions);
-    runDailyFoodFreight(context, workers, budgets, routeDistance, dayStart + 735, 2);
+    foodDispatch(735, foodAlert ? 1 : 2);
     for (const workersAtSite of produce.values()) {
       for (const { person, duration } of workersAtSite) runProduction(state, person, duration * 0.39, 963, materialDemand);
     }
     runDailyIndustryFreight(context, workers, budgets, routeDistance, dayStart + 975, freightPositions);
-    runDailyFoodFreight(context, workers, budgets, routeDistance, dayStart + 995, 2);
+    foodDispatch(995, 2);
     const students = [];
     const staffed = new Set();
-    const teaching = new Set();
+    const teaching = new Map();
     const careWorkers = {};
     for (const person of workers) {
       const duration = (budgets.get(person.id) ?? 0) - routeDistance(person.home, person.work) / 2.2;
@@ -3123,7 +3162,7 @@ export function createSimulation(seed = 14573, saved = null) {
         patrol(state, person, places[target].district, Math.max(0, duration - routeDistance(person.home, target) / 2.2) * 0.47);
       }
       staffed.add(person.work);
-      if (canTeach(person)) teaching.add(person.work);
+      if (canTeach(person)) teaching.set(person.work, (teaching.get(person.work) ?? 0) + 1);
       person.workAttendance += duration;
       if (healthSites[person.work]) {
         upkeepMedicalEquipment(state, person, duration);
@@ -3132,8 +3171,11 @@ export function createSimulation(seed = 14573, saved = null) {
       maintainFacility(state, person, duration * 0.68);
     }
     const taught = new Map();
-    for (const { person, duration } of students) if (teaching.has(person.work)
-      && (taught.get(person.work) ?? 0) < state.urban.assets[person.work].capacity) {
+    for (const { person, duration } of students) {
+      const teachers = teaching.get(person.work) ?? 0;
+      const capacity = places[person.work].service === 'nursery' ? nurseryCapacity(state, person.work, teachers)
+        : state.urban.assets[person.work].capacity;
+      if (!teachers || (taught.get(person.work) ?? 0) >= capacity) continue;
       taught.set(person.work, (taught.get(person.work) ?? 0) + 1);
       person.workAttendance += duration;
       if (escorts.has(person.id)) {
@@ -3358,6 +3400,7 @@ export function createSimulation(seed = 14573, saved = null) {
     for (let index = 0; index < days; index += 1) {
       state.time += DAY;
       state.busClock += DAY;
+      retireBeforeDailyShifts(context);
       civicTick(context, true);
       const { careWorkers, staffed } = settleDayWork();
       dailyShopping(staffed);
@@ -3468,12 +3511,14 @@ export function createSimulation(seed = 14573, saved = null) {
 
   function restore(snapshot) {
     const input = snapshot?.world;
-    if (![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, SAVE_VERSION].includes(snapshot?.version) || !input || !Array.isArray(input.residents)
+    if (![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, SAVE_VERSION].includes(snapshot?.version) || !input || !Array.isArray(input.residents)
       || !input.urban?.assets
       || input.residents.some(person => !places[person.home] || !places[person.location] || !person.traits)) return false;
     Object.assign(state, structuredClone(input));
     state.era = null;
     state.chronicle ??= [];
+    state.demography.arrivals ??= 0;
+    state.urban.populationPolicy = createPopulationPolicy(state.urban.populationPolicy ?? {});
     random.value = snapshot.random >>> 0;
     accumulator = snapshot.accumulator ?? 0;
     nextId = snapshot.nextId ?? 0;
@@ -3529,7 +3574,7 @@ export function createSimulation(seed = 14573, saved = null) {
       initProjectWork(project);
       project.escrow ??= project.status === 'building' ? Math.round(project.funds * (1 - project.progress) * 100) / 100 : 0;
       const asset = state.urban.assets[project.place];
-      if (places[project.place].planned && project.status === 'complete' && project.kind !== 'renovation') {
+      if (places[project.place].planned && project.status === 'complete' && !['renovation', 'home-repair'].includes(project.kind)) {
         asset.initialBuild ??= project;
       }
     }
@@ -3597,6 +3642,7 @@ export function createSimulation(seed = 14573, saved = null) {
         person.parking = parkingAt(person.parking?.place ?? person.home, person.id) ?? person.parking;
       }
     }
+    for (const person of state.residents) enforceRetirement(context, person);
     syncServices();
     syncVehicles();
     return true;

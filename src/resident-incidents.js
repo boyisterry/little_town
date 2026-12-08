@@ -1,5 +1,5 @@
 import { districts, places } from './world-data.js'
-import { repairSupply } from './town-systems.js'
+import { canTakeRepairShift, repairSupply } from './town-systems.js'
 import { setMood } from './population.js'
 
 const rank = { heard: 0, affected: 1, witness: 2, responder: 3, injured: 4 }
@@ -131,7 +131,8 @@ export function responseActions(resident, state, clinic, time = state.time) {
       continue
     }
     if (resident.age < 6 || (memory.acted && memory.role !== 'responder')) continue
-    if (memory.role === 'responder' && !(resident.medicalLeaveDay > Math.floor(time / 1440))) {
+    if (memory.role === 'responder' && (!incident.networkEdge || canTakeRepairShift(state, resident, incident))
+      && !(resident.medicalLeaveDay > Math.floor(time / 1440))) {
       const service = places[resident.work]?.service
       const repair = incident.type !== 'traffic' || service === 'repair' || service === 'order'
       if (repair && incident.networkEdge && !incident.partsUsed && resident.repairPart?.item !== (incident.type === 'pipe' ? 'pipes' : 'fixtures')) {

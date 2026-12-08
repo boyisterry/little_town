@@ -1,5 +1,5 @@
 import { places } from './world-data.js'
-import { DAY_MINUTES } from './demographic-rates.js'
+import { DAY_MINUTES, RETIREMENT_AGE } from './demographic-rates.js'
 import { availableStock, resources } from './town-materials.js'
 import { receiveIndustryGoods, takeIndustryGoods } from './urban-industry.js'
 import { inspect } from './quality-control.js'
@@ -25,6 +25,13 @@ const retrofit = [
   ['更换管线与设备', 'installer', 0.24, 2, { pipes: 2, fixtures: 2 }],
   ['竣工验收', 'engineer', 0.08, 1],
 ]
+const homeRepair = [
+  ['查验住房', 'engineer', 0.14, 1],
+  ['修补屋面和结构', 'builder', 0.54, 2, { concrete: 1, timber: 2 }],
+  ['修复给排水和电路', 'installer', 0.24, 1, { pipes: 1, fixtures: 1 }],
+  ['住房验收', 'engineer', 0.08, 1],
+]
+const stagesByKind = { park: greenSpace, renovation: retrofit, 'home-repair': homeRepair }
 export const tradeNames = { engineer: '工程师', builder: '结构工', installer: '安装技工', buyer: '采购员', driver: '货运司机' }
 const fleet = ['materials-1', 'materials-2', 'materials-3']
 const threshold = 0.000001
@@ -38,7 +45,7 @@ function atSite(person, id) {
 }
 
 export function projectTrades(resident) {
-  if (resident.age < 18 || resident.age >= 65 || !['worker', 'owner'].includes(resident.kind)) return []
+  if (resident.age < 18 || resident.age >= RETIREMENT_AGE || !['worker', 'owner'].includes(resident.kind)) return []
   if (resident.work === 'freight_hub') return []
   if (/货运司机/.test(resident.role)) return ['driver']
   if (/采购员/.test(resident.role)) return ['buyer', 'driver']
@@ -48,11 +55,17 @@ export function projectTrades(resident) {
   return []
 }
 
+function canCoverStructuralRepair(state, resident, project, trades) {
+  return state.urban.populationPolicy?.recovery && ['home-repair', 'renovation'].includes(project.kind)
+    && resident.work === 'construction' && (trades.includes('engineer') || trades.includes('installer'))
+    && (resident.career.skills?.utility ?? 0) >= 64 && resident.career.days >= 90
+}
+
 export function initProjectWork(project) {
   if (project.work) return
   const oldEffort = Math.min(project.goal, project.labor ?? 0)
   let left = oldEffort
-  const stages = (project.kind === 'park' ? greenSpace : project.kind === 'renovation' ? retrofit : standard)
+  const stages = (stagesByKind[project.kind] ?? standard)
     .map(([name, trade, share, slots, materials = {}], index, list) => {
       const goal = index === list.length - 1 ? project.goal - list.slice(0, index).reduce((sum, stage) => sum + Math.round(project.goal * stage[2]), 0)
         : Math.round(project.goal * share)
@@ -107,12 +120,14 @@ export function projectOffers(state, resident, time = state.time) {
       destination: location, label, bonus, duration: minutes, source: `${project.name} · ${phase.name}`, ...extra,
     })
     const crew = claims.filter(claim => claim.projectType === 'build').length
-    if (!shortages.length && trades.includes(phase.trade) && allowedSiteTime(state, time, true)
+    const rotation = phase.trade === 'builder' && !trades.includes('builder') && canCoverStructuralRepair(state, resident, project, trades)
+    if (!shortages.length && (trades.includes(phase.trade) || rotation) && allowedSiteTime(state, time, true)
       && availableUtility(state, 'power', project.place) >= electricLoad(phase)
       && crew < phase.slots) {
       const priority = project.kind === 'school' ? 19 : 0
       const crewPriority = ((phase.slots - crew) / phase.slots) * (project.kind === 'school' ? 47 : 11)
-      add('build', project.place, `去${project.name}${phase.name}`, 64 + priority, 88, { crewPriority, crew, slots: phase.slots })
+      const label = rotation ? `支援${project.name}${phase.name}` : `去${project.name}${phase.name}`
+      add('build', project.place, label, 64 + priority - (rotation ? 6 : 0), 88, { crewPriority, crew, slots: phase.slots, rotation })
     }
     for (const [material, required] of shortages) {
       if (claims.some(claim => claim.material === material)) continue
@@ -172,7 +187,9 @@ export function validProjectTask(state, resident, task, time = state.time) {
   if (!current || current.task.id !== task.id || !projectActive(current.project)) return false
   if (projectPhase(current.project)?.stage !== task.stage || resident.medicalLeaveDay > Math.floor(time / DAY_MINUTES)) return false
   const trade = { build: current.project.work.stages[task.stage].trade, order: 'buyer', haul: 'driver' }[task.projectType]
-  return projectTrades(resident).includes(trade)
+  const trades = projectTrades(resident)
+  return (trades.includes(trade) || current.task.rotation && trade === 'builder'
+    && canCoverStructuralRepair(state, resident, current.project, trades))
     && (current.task.status === 'carrying' || allowedSiteTime(state, time, task.projectType === 'build'))
 }
 
@@ -246,7 +263,8 @@ export function creditProjectWork(context, person, task, minutes, summarized = f
     || person.activityStarted > time || person.chatUntil > time)) return 0
   const phase = project.work.stages[task.stage]
   if (!phase.consumed && Object.entries(phase.materials).some(([id, units]) => (phase.received[id] ?? 0) < units)) return 0
-  const factor = 1 - state.urban.weather.severity * 0.56
+  const rotation = project.work.claims[person.id].rotation
+  const factor = (1 - state.urban.weather.severity * 0.56) * (rotation ? 0.72 : 1)
   const draw = electricLoad(phase)
   const poweredMinutes = draw ? availableUtility(state, 'power', project.place) / draw : Infinity
   const worked = Math.min(minutes, (phase.goal - phase.labor) / factor, poweredMinutes, (project.escrow ?? 0) / 0.0024)
@@ -255,6 +273,7 @@ export function creditProjectWork(context, person, task, minutes, summarized = f
   phase.consumed = true
   const proof = project.work.contributors[person.id] ??= { name: person.name, role: person.role, minutes: 0, summarized: 0 }
   proof[summarized ? 'summarized' : 'minutes'] += worked
+  if (rotation) proof.rotationMinutes = (proof.rotationMinutes ?? 0) + worked
   phase.labor = Math.min(phase.goal, phase.labor + worked * factor)
   project.labor = Math.min(project.goal, project.labor + worked * factor)
   project.progress = project.labor / project.goal

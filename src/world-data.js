@@ -251,6 +251,9 @@ const reservedLots = [
   ['west_school', '西园新校区', -98, -83, 'east', -84, 'school', 42],
   ['east_clinic', '松溪新门诊', 95, -82, 'west', 82, 'health', 26],
   ['south_care', '南桥日间照护站', -18, 100, 'north', 87, 'care', 34],
+  ['nursery_west', '白桦邻里托育站', -55, 30, 'south', 40, 'nursery', 12],
+  ['nursery_east', '东岸邻里托育站', 51, 30, 'south', 40, 'nursery', 12],
+  ['nursery_south', '南桥邻里托育站', -2, 97, 'north', 87, 'nursery', 12],
   ['shop_north', '西园邻里小铺', -55, -91, 'south', -77, 'meal', 23],
   ['shop_west', '白桦手作铺', -98, 33, 'east', -84, 'market', 24],
   ['shop_east', '松溪茶点铺', 95, 82, 'west', 82, 'meal', 24],
@@ -261,7 +264,8 @@ for (const [id, name, x, z, front, road, service, capacity] of reservedLots) {
   const [key, detail] = place(id, name, x, z, 13, 9, front, road, palettes[districtAt(x, z)], '◇',
     service === 'home' || service === 'health' ? [0, 24] : [7, 20], type, {
       service, planned: true, privateLot: id.startsWith('shop_'), apartments: service === 'home',
-      beds: service === 'home' ? capacity : 0, capacity: service === 'home' ? 0 : capacity, jobs: service === 'home' ? 0 : 12,
+      beds: service === 'home' ? capacity : 0, capacity: service === 'home' ? 0 : capacity,
+      jobs: service === 'home' ? 0 : service === 'nursery' ? 4 : 12,
     })
   places[key] = detail
 }

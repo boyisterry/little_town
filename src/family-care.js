@@ -2,6 +2,12 @@ import { DAY_MINUTES as DAY } from './demographic-rates.js'
 import { places } from './world-data.js'
 
 export const escortAge = 12
+export const nurserySites = Object.values(places).filter(place => place.service === 'nursery')
+export const nurseryTravelLimit = 105
+
+export function nurseryCapacity(state, id, staff) {
+  return Math.min(state.urban.assets[id].capacity, staff * 6)
+}
 
 export function guardiansOf(child, lookup) {
   return child.parents.map(lookup).filter(adult => adult?.age >= 18 && adult.home === child.home)

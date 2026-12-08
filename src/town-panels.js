@@ -1,12 +1,12 @@
 import { busRoute, districts, places, routeBetween } from './world-data.js'
-import { calendarAt, DAY_MINUTES, populationSources, YEAR_DAYS } from './demographic-rates.js'
+import { calendarAt, DAY_MINUTES, populationSources, RETIREMENT_AGE, YEAR_DAYS } from './demographic-rates.js'
 import { projectStatus, tradeNames } from './project-work.js'
 import { resources, securityCondition, sourceRequirements, utilityOutput } from './town-economy.js'
-import { foodAmount, foodDemand, foodProcessors, foodProducers, foodRetailers, foodStockAt, foodStorageCapacity, foodSupplies,
+import { foodAmount, foodDemand, foodProcessors, foodProducers, foodRetailers, foodStockAt, foodStorageCapacity, foodSupplies, foodSupplyAlert,
   foodTypes, foodVolume, foodWarehouses, foodWorksites, foodWorkStatus, produceMarkets, retailCatchment } from './food-chain.js'
 import { generationConnection, networkDistricts, substations, utilityLineRate, utilityLines, utilityServiceArea, utilitySources, utilityStateLabel, utilityStatus, utilityUnits } from './utility-network.js'
-import { constructionConnection, operational, planningBlock, planningDuty } from './town-systems.js'
-import { civicLevyBrackets, taxRates, treasuryReport } from './town-finance.js'
+import { constructionConnection, operational, planningBlock, planningDuty, repairSupply } from './town-systems.js'
+import { civicLevyBrackets, taxRates, treasuryReport, workingCapitalPolicy } from './town-finance.js'
 import { communicationOnline, factories, factoryBlockers, goods, goodsMarkets, householdGoods, industryStock, landfillCapacity } from './urban-industry.js'
 import { heatCapacity, powerPlants, riverCapacity, siteBatteries, storageLimits } from './urban-utilities.js'
 import { healthSites, medicalPrograms, medicalWarehouse } from './care-data.js'
@@ -18,6 +18,9 @@ import { digitalLink, serverCapacity } from './digital-services.js'
 import { inspectionStages } from './quality-control.js'
 import { adultPathNames, developmentLabels, developmentProfile, developmentTraits } from './resident-development.js'
 import { laborRules, marketPostings, qualificationNames } from './career-market.js'
+import { minimumHomeCondition } from './population-policy.js'
+import { nurserySites } from './family-care.js'
+import { conceptionAgeLimit, conceptionMinAge, fertilityReference } from './fertility.js'
 
 export const weatherIcons = { clear: 'Sun', clouds: 'Cloud', rain: 'CloudRain', storm: 'CloudLightning', heat: 'Sun', snow: 'Snowflake' }
 const roleLabels = { child: '学龄前', student: '在学', worker: '雇员', owner: '经营者', adult: '待业或其他', retired: '退休' }
@@ -38,9 +41,9 @@ const facilityGroups = [
   { id: 'transport', name: '交通、物流与环卫', glyph: 'Bus', tone: 'amber', includes: place => ['logistics', 'transport', 'sanitation'].includes(place.service) },
   { id: 'government', name: '政务与应急', glyph: 'Landmark', tone: 'violet', includes: place => ['civic', 'order', 'rescue'].includes(place.service) },
   { id: 'park', name: '公园与广场', glyph: 'Trees', tone: 'grass', includes: place => place.service === 'park' },
-  { id: 'housing', name: '住宅扩建', glyph: 'Building2', tone: 'grass', includes: place => place.beds > 0 },
+  { id: 'housing', name: '住宅社区', glyph: 'Building2', tone: 'grass', includes: place => place.beds > 0 },
 ]
-const facilities = Object.values(places).filter(place => !place.beds || place.planned)
+const facilities = Object.values(places)
   .map(place => ({ place, group: facilityGroups.find(item => item.includes(place)) }))
   .sort((a, b) => facilityGroups.indexOf(a.group) - facilityGroups.indexOf(b.group))
 const zoneUses = {
@@ -181,10 +184,11 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
         <span>${safe(places[claim.from].name)} → ${safe(places[claim.to].name)}</span>
         ${tag(claim.cargo ? '已装车' : '前往装货点', claim.cargo ? 'grass' : 'blue')}</div>`).join('')
     const receipts = food.receipts.slice(0, 8).map(entry => `<div class="supply-entry"><strong>${safe(entry.name)}送达 ${Math.round(entry.units)} 份</strong>
-      <span>${linkFacility(entry.from)} → ${linkFacility(entry.to)}</span><small>${compactDate(entry.time)} · ${foodGoods(entry.goods)}${entry.summarized ? ' · 按日结算' : ''}</small></div>`).join('')
+      <span>${linkFacility(entry.from)} → ${linkFacility(entry.to)}</span><small>${compactDate(entry.time)} · ${foodGoods(entry.goods)}${foodProducers[entry.from] && places[entry.to].service === 'market' ? ' · 产地直供' : ''}${entry.summarized ? ' · 按日结算' : ''}</small></div>`).join('')
     const stores = foodRetailers.filter(place => assets[place.id].active)
     const last = food.lastDay
     return `<div class="civic-stats supply-stats">${stat(Math.round(foodDemand(state)), '每日用餐需求')}${stat(food.lastDay ? Math.round(food.lastDay.meals) : '—', '最近一日实吃份数')}${stat(coverage, '短程步行可采购')}</div>
+      ${foodSupplyAlert(state) ? `<p class="network-note">供餐不足，已提高紧缺菜场和产地直供运单的调度优先级。</p>` : ''}
       ${heading('买菜、在家做饭和外出用餐')}
       <div class="civic-stats">${stat(last?.marketBaskets == null ? '—' : Math.round(last.marketBaskets), '最近一日菜场采购')}
         ${stat(last?.homeCooked == null ? '—' : Math.round(last.homeCooked), '在家做饭份数')}
@@ -313,7 +317,8 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     const asset = state.urban.assets[place.id]
     if (!asset.active) return ''
     const upkeep = state.urban.economy.lastMaintenance[place.id]
-    const renovation = state.urban.projects.find(item => item.place === place.id && item.kind === 'renovation' && item.status === 'complete')
+    const isRepair = item => ['renovation', 'home-repair'].includes(item?.kind)
+    const renovation = state.urban.projects.find(item => item.place === place.id && isRepair(item) && item.status === 'complete')
     const condition = Math.round(asset.condition)
     const stateTag = condition >= 70 ? tag('良好', 'grass') : condition >= 45 ? tag('老化', 'amber') : tag('待检修', 'rose')
     return `<section class="facility-section">
@@ -321,9 +326,10 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       <div class="facility-condition"><span>当前状况</span><strong>${condition}%</strong></div>
       ${bar(condition)}
       <div class="facility-notes">
+        ${place.beds ? `<p>住房状况验收 · ${asset.condition >= minimumHomeCondition ? '合格' : '待修缮'}</p>` : ''}
         <p>${upkeep ? `最近检修 ${residentLink(upkeep)} · ${compactDate(upkeep.time)} ${formatClock(upkeep.time)}${upkeep.summarized ? ' · 按日结算' : ''}` : '暂无日常检修记录'}</p>
-        ${renovation ? `<p>最近翻修验收 ${compactDate(renovation.completedAt)}</p>` : ''}
-        ${project?.status === 'building' && project.kind === 'renovation' ? `<p>翻修工程 ${(project.progress * 100).toFixed(1)}%</p>` : ''}
+        ${renovation ? `<p>最近修缮验收 ${compactDate(renovation.completedAt)}</p>` : ''}
+        ${project?.status === 'building' && isRepair(project) ? `<p>修缮工程 ${(project.progress * 100).toFixed(1)}%</p>` : ''}
       </div>
     </section>`
   }
@@ -557,7 +563,7 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     }).join('')
     const receipts = industry.receipts.slice(0, 8).map(entry =>
       `<div class="supply-entry"><strong>${safe(entry.name)}送达 ${decimal.format(entry.amount)} ${goods[entry.item].unit}${goods[entry.item].name}</strong>
-        <span>${safe(placeName(entry.from))} → ${safe(placeName(entry.to))}</span><small>${compactDate(entry.time)} · ${formatClock(entry.time)}${entry.summarized ? ' · 按日结算' : ''}</small></div>`).join('')
+        <span>${safe(placeName(entry.from))} → ${safe(placeName(entry.to))}</span><small>${compactDate(entry.time)} · ${formatClock(entry.time)}${entry.reserve ? ' · 保供支援班次' : ''}${entry.summarized ? ' · 按日结算' : ''}</small></div>`).join('')
     return heading('河东制造与物流', linkFacility('freight_hub', '货运中心'))
       + rows + heading('最近货运签收')
       + (receipts ? '<div class="supply-ledger">' + receipts + '</div>' : empty('等待第一批货车签收。'))
@@ -593,7 +599,7 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
   }
 
   function planningPanel() {
-    const team = state.residents.filter(person => planningDuty(person))
+    const team = state.residents.filter(person => planningDuty(person, state))
     const { proposals } = state.urban.planning
     const day = Math.floor(state.time / DAY_MINUTES)
     const staff = team.map(person => {
@@ -629,7 +635,7 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     const expenses = row => (row?.services ?? 0) + (row?.emergency ?? 0) + (row?.projects ?? 0)
     const accounts = [
       ['工资所得税', recent.wages], ['经营所得税', recent.business], ['水电、住房及服务收入', recent.fees - recent.civicLevy],
-      ['公共服务调节费', recent.civicLevy], ['工程结余退回', recent.refunds], ['公共服务运行', -recent.services],
+      ['公共服务调节费', recent.civicLevy], ['工程结余及周转借款归还', recent.refunds], ['公共服务运行', -recent.services],
       ['应急处置', -recent.emergency], ['公共工程拨款', -recent.projects],
     ]
     return heading('市政账本', '<span class="section-meta">单位 · 镇币</span>') + `
@@ -643,8 +649,10 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
         <div>全镇账户合计 ${amount(total - ledger.accounts[outsideAccount])} 镇币 · 外港账户 ${amount(ledger.accounts[outsideAccount])} 镇币</div>
         <div>含外港账面差 ${amount(total - ledger.opening)} 镇币</div></div>
       ${heading('企业经营与内部周转', `<span class="section-meta">待清工资 ${Object.keys(ledger.wagesDue).length} 人</span>`)}
+      <p class="network-note">互助金按实结算，单家流动借款上限 ${workingCapitalPolicy.mutualLimit} 镇币。关键物资签收后可调用镇库保供周转，单家保供借款上限 ${workingCapitalPolicy.guaranteeLimit} 镇币。后续货款和经营结余用于归还。</p>
       <div class="supply-ledger">${Object.entries(ledger.accounts).map(([id, coins]) => `<div class="system-row"><div>${safe(accountNames[id])}</div>
-        <b>${amount(coins)}<small>${ledger.debt[id] ? `借款待还 ${amount(ledger.debt[id])}` : '可用余额'}</small></b></div>`).join('')}</div>
+        <b>${amount(coins)}<small>${ledger.debt[id] ? `互助金待还 ${amount(ledger.debt[id])}` : '可用余额'}
+        ${ledger.guarantees?.[id] ? ` · 镇库待还 ${amount(ledger.guarantees[id])}` : ''}</small></b></div>`).join('')}</div>
       ${heading('最近实际结算')}
       <div class="supply-ledger">${Object.values(ledger.lastByKind).sort((a, b) => b.time - a.time).slice(0, 20).map(moneyReceipt).join('')}
       </div>
@@ -676,6 +684,7 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
         <li><strong>录用与签约</strong><p>单位发出录用后预留名额 ${laborRules.offerDays} 天。居民可以接受、拒绝或保留录用继续考虑。合同在约定日期生效，实际出勤产生工资。</p></li>
         <li><strong>带薪试岗与转正</strong><p>适用岗位可申请 ${laborRules.trialDays} 天带薪试岗。单位复核实际出工和考核表现，正式合同需要本人再次确认。</p></li>
         <li><strong>离岗与转行</strong><p>居民可在职求职、申请改班、辞职或复学。到期交接后释放岗位，欠薪由原付款账户结算。</p></li>
+        <li><strong>退休与接班</strong><p>年满 ${RETIREMENT_AGE} 岁结束雇佣和经营班次。单位按交接年内的退休人数提前调整招聘和实训优先级。</p></li>
         <li><strong>资助与治安</strong><p>家庭生活费由同住家人实际同意并支付。财物损失由在岗治安人员核查并执行实际返还或罚款。</p></li>
       </ul>
       <div class="civic-stats">${stat(postings.length, '发布职位')}${stat(market.totals['获得录用'] ?? 0, '累计录用通知')}
@@ -683,7 +692,8 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       ${heading('单位在招岗位', `<span class="section-meta">${units.size} 家单位</span>`)}
       ${units.size ? [...units.entries()].sort(([, a], [, b]) => b[0].priority - a[0].priority).map(([place, rows]) =>
         `<details class="city-item"><summary><strong>${safe(places[place].name)}</strong> · 各工种共用 ${rows[0].unitSeats} 个名额</summary>
-          ${rows.map(row => `<p>${safe(row.role)} · ${row.openings} 个 · ${row.hours ? `${safe(qualificationNames[row.field])} ${row.hours} 小时` : '可申请入门岗位'}${row.trial ? ' · 可申请试岗' : ''}</p>`).join('')}</details>`).join('')
+        ${rows[0].retiring ? `<small>${rows[0].retiring} 位职员进入退休交接年</small>` : ''}
+        ${rows.map(row => `<p>${safe(row.role)} · ${row.openings} 个 · ${row.hours ? `${safe(qualificationNames[row.field])} ${row.hours} 小时` : '可申请入门岗位'}${row.trial ? ' · 可申请试岗' : ''}</p>`).join('')}</details>`).join('')
         : empty('当前没有已发布的岗位。')}
       ${heading('近期招聘与生涯记录')}
       ${market.events.length ? laborEntries(market.events.slice(0, 12)) : empty('暂无生涯变动记录。')}`
@@ -721,7 +731,7 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       }).join('')}
       ${heading('实名签收')}
       ${receipts.length ? '<div class="supply-ledger">' + receipts.map(entry => `<div class="supply-entry"><strong>${residentLink(entry)} · ${goods[entry.item].name}
-        ${decimal.format(entry.amount)} ${goods[entry.item].unit}</strong><span>${linkFacility(entry.from)} → ${linkFacility(entry.to)}</span><small>${compactDate(entry.time)}${entry.publicPurchase ? ' · 镇库保供采购' : ''}${entry.consigned ? ' · ' + decimal.format(entry.consigned) + ' 箱代销' : ''}</small></div>`).join('') + '</div>' : empty('尚无签收记录。')}
+        ${decimal.format(entry.amount)} ${goods[entry.item].unit}</strong><span>${linkFacility(entry.from)} → ${linkFacility(entry.to)}</span><small>${compactDate(entry.time)}${entry.publicPurchase ? ' · 镇库保供采购' : ''}${entry.reserve ? ' · 保供支援班次' : ''}${entry.consigned ? ' · ' + decimal.format(entry.consigned) + ' 箱代销' : ''}</small></div>`).join('') + '</div>' : empty('尚无签收记录。')}
       ${retail.length ? heading('居民购买记录') + '<div class="supply-ledger">' + retail.map(([id, { last }]) =>
         `<div class="supply-entry"><strong>${residentLink(last)} · ${goods[id].name} ${decimal.format(last.amount)} ${goods[id].unit}</strong>
         <span>${linkFacility(last.place)} · 实付 ${amount(last.paid)} 镇币</span><small>${compactDate(last.time)}${last.recipientId !== last.residentId ? ' · 家人代购' : ''}</small></div>`).join('') + '</div>' : ''}
@@ -773,6 +783,10 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     const log = [[incident.affected, '涉事'], [incident.witnesses, '目击'], [incident.dispatched, '接警'], [incident.responded, '参与处置']]
       .filter(([people]) => people?.length).map(([people, label]) => label + ' ' + people.length + ' 人')
     const reporter = town.resident(incident.reportedBy)
+    const reserve = ongoing && !incident.partsUsed ? repairSupply(state, incident) : null
+    const stage = incident.networkEdge && !incident.partsUsed
+      ? reserve ? `可到${places[reserve.source].name}领取${goodName(reserve.item)}` : '待补充有库存的抢修领料点'
+      : incident.labor > 0 ? '按现场出工结算恢复进度' : '等待有资质的人员到场'
     return `<article class="city-item incident-item">
       <div class="city-item-title"><span class="city-item-icon tone-${ongoing ? 'rose' : 'blue'}">${icon(type, 17)}</span>
         <div><strong>${safe(incident.title)}</strong><small>${compactDate(incident.start)} · ${formatClock(incident.start)}</small></div>
@@ -781,7 +795,8 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       ${incident.affectedDistricts?.length ? `<p class="incident-people">受影响街区 ${safe(incident.affectedDistricts.map(id => districts[id].name).join('、'))}</p>` : ''}
       ${log.length ? `<p class="incident-people">${log.join(' · ')}</p>` : ''}
       ${reporter ? `<p>由 <button class="text-button" type="button" data-action="resident" data-value="${safe(reporter.id)}">${safe(reporter.name)}</button> 报告现场情况</p>` : ''}
-      ${ongoing ? `<div class="incident-progress">${bar(percent(incident.labor / incident.goal))}<small>${incident.networkEdge && !incident.partsUsed && state.urban.economy.stock[incident.type === 'pipe' ? 'pipes' : 'fixtures'] < 0.65 ? '等待备用物资' : incident.labor > 0 ? '按现场出工结算恢复进度' : '等待有资质的人员到场'}</small></div>` : ''}
+      ${ongoing ? `<div class="incident-progress">${bar(percent(incident.labor / incident.goal))}<small>${safe(stage)}</small></div>` : ''}
+      ${incident.partProof ? `<p class="incident-people">${safe(incident.partProof.name)}从${safe(places[incident.partProof.source]?.name ?? '抢修领料点')}领取后到场安装。</p>` : ''}
       <div class="incident-actions">
         ${ongoing ? `<button class="text-button" type="button" data-action="locate-incident" data-value="${safe(incident.id)}">${icon('MapPin', 13)}在地图查看</button>` : ''}
         ${related ? `<button class="text-button" type="button" data-action="incident-conversations" data-value="${safe(incident.id)}">${icon('MessageCircle', 13)}查看相关对话</button>` : ''}
@@ -946,6 +961,8 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     const memories = (resident.incidentMemory ?? []).slice().reverse().slice(0, 8)
     const pay = resident.career.lastPay
     const levy = resident.career.lastCivicLevy
+    const plan = resident.career.familyPlan
+    const support = resident.career.lastFamilySupport
     return `<div class="profile-card"><div class="identity">${portrait(resident)}<div><h3>${safe(resident.name)}</h3><p>${resident.age} 岁 · ${safe(resident.role)}</p></div></div></div>
       ${residentSummary(resident)}
       ${pay ? heading('最近收入', `<span class="section-meta">${compactDate(pay.time)} · 镇币</span>`)
@@ -956,6 +973,12 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       <div class="mood-meters">${moods.map(([label, value]) => `<div><span>${label}</span>${bar(value)}<b>${Math.round(value)}</b></div>`).join('')}</div>
       ${growthHistory(resident)}
       ${careerHistory(resident)}
+      ${plan || support ? heading('家庭安排') : ''}
+      ${plan ? `<details class="city-item"><summary>${safe(plan.chosen)} · ${compactDate(plan.time)}</summary>
+        <p>住房供给系数 ${decimal.format(plan.outlook.housing)} · 家庭可用存款 ${amount(plan.outlook.liquid)} 镇币 · 压力 ${Math.round(plan.outlook.pressure)}</p>
+        <p>${plan.outlook.care ? linkFacility(plan.outlook.care, '查看当时可用的托育站') : '当时附近暂缺可用托育名额'} · ${plan.outlook.support ? '符合家庭补助预算条件' : '按现有家庭收入安排'}</p>
+        ${plan.options.map(option => `<small>${safe(option.label)} ${(100 * option.probability).toFixed(1)}% · 得分 ${option.score}</small>`).join('<br>')}</details>` : ''}
+      ${support?.kind ? `<p class="network-note">${safe(support.kind)}到账 ${amount(support.paid)} 镇币 · ${compactDate(support.time)}</p>` : ''}
       ${memories.length ? `${heading('事件见闻')}<ol class="life-list">${memories.map(memory => `<li>
         <div><strong>${safe(memory.title)}</strong><small>${compactDate(memory.time)}</small></div>
         <p>${safe(memory.label)}${memory.sourceName ? ' · 从' + safe(memory.sourceName) + '听说' : ''}</p>
@@ -963,17 +986,55 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
       ${heading('生涯轨迹')}<ol class="life-list">${entries}${origin}</ol>`
   }
 
+  function familyPolicyPanel(policy) {
+    const care = policy?.care
+    const totals = state.urban.finance.ledger.totals
+    const grants = ['孕产家庭补助', '婴幼儿照护补助', '托育家庭补助', '幼儿养育补助', '家庭安居补助']
+    const paid = grants.reduce((sum, kind) => sum + (totals[kind]?.amount ?? 0), 0)
+    const sites = new Map(care?.sites.map(site => [site.place, site]) ?? [])
+    const rows = nurserySites.map(place => {
+      const site = sites.get(place.id)
+      const building = state.urban.projects.some(project => project.place === place.id && project.status === 'building')
+      const status = site ? `${site.staff} 名照护员 · 已分配 ${site.enrolled}／${site.seats}` : building ? '施工中'
+        : state.urban.assets[place.id].active ? '等待排班或供给' : '预留地'
+      return `<div class="supply-entry">${linkFacility(place.id)}<small>${safe(status)}</small></div>`
+    }).join('')
+    return heading('家庭与托育', policy?.recovery ? tag('家庭支持启动', 'grass') : '')
+      + `<div class="civic-stats">${stat(care?.enrolled ?? 0, '已分配托育名额')}${stat(care ? Math.max(0, care.preschool - care.enrolled) : 0, '待安排托育')}
+        ${stat((state.urban.healthcare.prenatal ?? 0), '已完成孕期服务')}</div>
+      <div class="supply-ledger">${rows}</div>
+      <p class="network-note">家庭补助累计实付 ${amount(paid)} 镇币 · 镇内安居 ${number.format(policy?.moves ?? 0)} 户次</p>
+      ${grants.some(kind => totals[kind]?.count) ? `<p class="network-note">${grants.filter(kind => totals[kind]?.count)
+        .map(kind => `${kind} ${number.format(totals[kind].count)} 笔`).join(' · ')}</p>` : ''}`
+  }
+
+  function fertilityPanel(report) {
+    const period = report.firstYear === report.lastYear ? `第 ${report.lastYear} 年` : `第 ${report.firstYear}–${report.lastYear} 年`
+    const details = report.days ? `${period} · ${number.format(report.days)} 个统计日` : '等待首次按日结算'
+    const rows = report.bands.filter(band => band.townTarget > 0 || band.births > 0).map(band => `<div class="system-row">
+      <div><strong>${band.label}</strong><small>${band.townTarget ? `校准目标 ${decimal.format(band.townTarget)} · ` : ''}实际出生 ${number.format(band.births)} 人</small></div>
+      <b>${band.rate === null ? '—' : decimal.format(band.rate)}<small>小镇实测</small></b></div>`).join('')
+    return heading('生育率', `<span class="section-meta">${details}</span>`)
+      + `<div class="civic-stats">${stat(report.tfr?.toFixed(2) ?? '—', '小镇总和生育率')}
+        ${stat(fertilityReference.tfr.toFixed(2), `${fertilityReference.year} 年全球基准`)}</div>
+        <p class="network-note">分年龄值以每千名同龄女性每年的活产数计。总和生育率至少累计一年后计算。</p>
+        <div class="supply-ledger">${rows}</div>`
+  }
+
   function population(tab) {
     const report = town.population()
     const tabs = paneTabs([['distribution', '人口分布'], ['deaths', '死亡报告'], ['sources', '数据口径']], tab, 'population-tab')
     const era = state.era
     const changes = report.total - report.original
+    const policy = state.urban.populationPolicy
     const timeline = `
       <div class="population-hero">
         <div><strong>${number.format(report.total)}</strong><span>常住人口</span></div>
         ${tag(changes ? `较开局 ${changes > 0 ? '+' : ''}${changes}` : '开局 500 人', changes < 0 ? 'amber' : 'grass')}
       </div>
-      <div class="civic-stats">${stat(report.births, '累计出生')}${stat(report.deaths, '累计死亡')}${stat(report.arrivals, '累计迁入')}</div>
+      <div class="civic-stats">${stat(report.births, '累计出生')}${stat(report.deaths, '累计死亡')}
+        ${stat(report.naturalChange > 0 ? '+' + number.format(report.naturalChange) : report.naturalChange, '自然增减')}</div>
+      ${report.arrivals ? `<p class="network-note">旧版存档累计曾迁入 ${number.format(report.arrivals)} 人。从此次加载起按封闭人口结算。</p>` : ''}
       <div class="era-control">${era ? `
         ${bar(percent(era.done / era.total))}
         <div><span>已结算 ${era.done}／${era.total} 天</span><button type="button" data-action="era-cancel">停止推演</button></div>` : `
@@ -984,6 +1045,10 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
     if (tab === 'sources') return timeline + tabs + sourceNotes()
     const high = Math.max(1, ...report.bands.map(item => item.count))
     return timeline + tabs + `
+      ${heading('封闭人口')}
+      <p class="network-note">常住人口随出生和死亡变化。满 ${RETIREMENT_AGE} 岁退休，关键岗位提前安排接班。</p>
+      ${fertilityPanel(report.fertility)}
+      ${familyPolicyPanel(policy)}
       ${heading('年龄分布', `<span class="section-meta">平均 ${report.meanAge.toFixed(1)} 岁</span>`)}
       <div class="population-bars">${report.bands.map(item => `<div><span>${item.label}</span>${bar(100 * item.count / high)}<b>${item.count}</b></div>`).join('')}</div>
       ${heading('生活阶段')}
@@ -1022,7 +1087,9 @@ export function createTownPanels({ state, town, icon, safe, portrait, placeName,
   }
 
   function sourceNotes() {
-    return `${heading('参考数据')}${populationSources.map(source =>
+    const fertility = { ...fertilityReference,
+      note: `${fertilityReference.year} 年全球估计，每名女性 ${fertilityReference.tfr.toFixed(2)} 个活产。小镇在 ${conceptionMinAge}–${conceptionAgeLimit - 1} 岁的受孕年龄范围内按年龄别曲线校准。` }
+    return `${heading('参考数据')}${[...populationSources, fertility].map(source =>
       `<article class="source-row"><p>${safe(source.note)}</p><a href="${safe(source.url)}" target="_blank" rel="noopener noreferrer">${safe(source.title)}${icon('ArrowRight', 13)}</a></article>`).join('')}
       ${heading('模拟口径')}
       <p class="population-explainer">死亡按日抽样。年龄段概率换成每日风险，扣除基础意外份额后，再根据健康、天气、交通和当日暴露合并。事故发生、管网故障、婚育意愿和工程进度使用模拟参数。长期推演按日结算，普通速度下逐分钟演算道路、活动和对话。</p>`

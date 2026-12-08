@@ -1,4 +1,5 @@
 export const YEAR_DAYS = 365
+export const RETIREMENT_AGE = 60
 export const DAY_MINUTES = 1440
 export const INITIAL_POPULATION = 500
 

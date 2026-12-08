@@ -127,6 +127,28 @@ test('a vacancy can reject an unqualified resident and recognized skills require
   assert(applicant.career.skills.clinical < vacancy.hours)
 })
 
+test('a retiring freight crew opens supervised succession training without appointing the learner', () => {
+  const { state, context } = fixture()
+  const hub = 'freight_hub'
+  const crew = state.residents.filter(person => person.work === hub)
+  const [mentor, learner] = crew
+  for (const person of crew) person.role = '货运调度员'
+  Object.assign(mentor, { age: 59, role: '干线货运司机' })
+  mentor.career.skills.driving = 19
+  mentor.career.days = 90
+  learner.career.skills.driving = 17
+  const plan = createCareerPlanner(context)
+  const lesson = plan(learner).find(option => option.type === 'train' && option.driverPlacement === hub)
+  assert(lesson && lesson.destination === hub)
+  assert(!executeCareerAction(context, learner, lesson, new Map(), 70).ok)
+  const roster = new Map([[hub, [mentor]]])
+  assert(executeCareerAction(context, learner, lesson, roster, 70).ok)
+  assert.equal(learner.career.history[0].mentorId, mentor.id)
+  assert.equal(learner.career.history[0].type, '职业资格')
+  assert.equal(learner.role, '货运调度员')
+  assert(plan(learner).some(option => option.type === 'apply' && option.place === hub && option.role === '干线货运司机'))
+})
+
 test('the former employer retains a wage claim after a worker changes jobs', () => {
   const { state, applicant } = fixture()
   const accounts = state.urban.finance.ledger.accounts

@@ -12,6 +12,9 @@ const publicUtilities = new Set(['water', 'energy', 'rescue', 'sanitation', 'tel
 const money = amount => Math.round(amount * 100) / 100
 const treasury = 'treasury'
 const lender = 'credit'
+export const workingCapitalPolicy = Object.freeze({ mutualLimit: 105, guaranteeLimit: 180, dailyGuarantee: 36,
+  dailyEssentialProcurement: 42, reserve: continuityReserve })
+const guaranteeSectors = new Set(['food', 'shops', 'industry', 'materials', 'freight'])
 const accountNames = { treasury: '镇库', food: '农食合作社', shops: '零售合作社', industry: '制造合作社', materials: '建材与工程合作社',
   freight: '货运合作社', mobility: '车辆服务合作社', credit: '流动资金互助金', [outsideAccount]: '外港结算账户' }
 const startingFunds = { food: 1250, shops: 1550, industry: 1550, materials: 1150, freight: 1400, mobility: 850, credit: 900 }
@@ -28,7 +31,7 @@ const vehicleOrderingReserve = 95
 
 export function createFinance() {
   return { days: [], ledger: { accounts: { ...startingFunds, [outsideAccount]: outsideOpening }, entries: [], receipts: {}, lastByKind: {}, totals: {}, usage: {}, debt: {},
-    wagesDue: {}, wageClaims: {}, saleDay: {}, sequence: 0, opening: null } }
+    guarantees: {}, continuityDay: null, wagesDue: {}, wageClaims: {}, saleDay: {}, sequence: 0, opening: null } }
 }
 
 export function operatingAccount(id) {
@@ -105,17 +108,60 @@ function transfer(state, from, to, requested, kind, detail = {}, account = from 
   return paid
 }
 
-function borrowForSettlement(state, account, wanted) {
+function borrowForSettlement(state, account, wanted, guarantee = false, detail = {}) {
   if (account === treasury || balanceOf(state, account) >= wanted) return
-  const debt = ledger(state).debt
+  const book = ledger(state)
+  const debt = book.debt
   const available = availableSettlementCredit(state, account)
-  const amount = transfer(state, lender, account, Math.min(available, wanted - balanceOf(state, account)), '内部周转借款')
+  const amount = transfer(state, lender, account, Math.min(available, wanted - balanceOf(state, account)), '内部周转借款', detail)
   if (amount) debt[account] = money((debt[account] ?? 0) + amount)
+  if (!guarantee || balanceOf(state, account) >= wanted) return
+  const approved = Math.min(guaranteeCapacity(state, account), wanted - balanceOf(state, account))
+  const funded = transfer(state, treasury, account, approved, '保供周转借款', detail)
+  if (funded) {
+    const balances = (book.guarantees ??= {})
+    balances[account] = money((balances[account] ?? 0) + funded)
+    const day = continuityActivity(state)
+    day.lent = money(day.lent + funded)
+  }
 }
 
 function availableSettlementCredit(state, account) {
   if (typeof account !== 'string' || account === treasury) return 0
-  return Math.min(balanceOf(state, lender), Math.max(0, 105 - (ledger(state).debt[account] ?? 0)))
+  return Math.min(balanceOf(state, lender), Math.max(0, workingCapitalPolicy.mutualLimit - (ledger(state).debt[account] ?? 0)))
+}
+
+function continuityActivity(state, create = true) {
+  const book = ledger(state)
+  const day = Math.floor(state.time / DAY_MINUTES)
+  if (book.continuityDay?.day === day) return book.continuityDay
+  if (create) return book.continuityDay = { day, lent: 0, purchased: 0 }
+  return null
+}
+
+function guaranteeCapacity(state, account) {
+  if (!guaranteeSectors.has(account)) return 0
+  const used = continuityActivity(state, false)?.lent ?? 0
+  return Math.max(0, Math.min(balanceOf(state, treasury) - continuityReserve, workingCapitalPolicy.dailyGuarantee - used,
+    workingCapitalPolicy.guaranteeLimit - (ledger(state).guarantees?.[account] ?? 0)))
+}
+
+export function essentialPurchaseCapacity(state, from, to, item, requested) {
+  const unit = wholesalePrice(item, from) * (1 + freightRate(item, cargoAccount(from, item), treasury))
+  const spent = continuityActivity(state, false)?.purchased ?? 0
+  const available = Math.max(0, Math.min(balanceOf(state, treasury) - continuityReserve,
+    workingCapitalPolicy.dailyEssentialProcurement - spent))
+  return Math.min(requested, available / unit)
+}
+
+function repaySettlementCredit(state, account, receipts, detail = {}) {
+  const book = ledger(state)
+  const debt = book.debt[account] ?? 0
+  const returned = transfer(state, account, lender, Math.min(debt, receipts), '随到货结款归还借款', detail)
+  if (returned) book.debt[account] = money(debt - returned)
+  const guaranteed = book.guarantees?.[account] ?? 0
+  const repaid = transfer(state, account, treasury, Math.min(guaranteed, receipts - returned), '归还保供周转借款', detail, 'refunds')
+  if (repaid) book.guarantees[account] = money(guaranteed - repaid)
 }
 
 export function bookHarborCargo(state, manifest, units, worker, price) {
@@ -145,6 +191,20 @@ export function hiringFunds(state, place, reserved = 0) {
 export function householdAllowance(state, sponsor, resident, amount) {
   return transfer(state, sponsor, resident, Math.min(amount, Math.max(0, sponsor.career.savings - 4)),
     '家庭生活支持', { residentId: resident.id, place: resident.home })
+}
+
+export const familyFundAvailable = state => Math.max(0, state.urban.budget - continuityReserve - 400)
+
+export function payFamilySupport(state, guardian, amount, kind, dependent = guardian, service = guardian.home) {
+  const paid = transfer(state, treasury, guardian, Math.min(familyFundAvailable(state), amount),
+    kind, { place: service, home: guardian.home, residentId: guardian.id, recipientId: dependent.id })
+  if (paid) guardian.career.lastFamilySupport = { time: state.time, dependent: dependent.name, kind, place: service, paid }
+  return paid
+}
+
+export function payReserveRepair(state, person, incident, minutes) {
+  return transfer(state, treasury, person, minutes * 0.0035, '应急后备班次报酬',
+    { residentId: person.id, place: incident.place, incidentId: incident.id, minutes }, 'emergency')
 }
 
 export function civilSettlement(state, from, to, amount, kind, caseId) {
@@ -242,7 +302,8 @@ export function householdPurchase(state, person, place, price, item, units, reci
 }
 
 export function recordConsignment(state, from, to, item, units, driver) {
-  recordMove(state, item === 'food' ? '食品代销签收' : '日用品代销签收', cargoAccount(from, item), cargoAccount(to, item), 0,
+  const kind = item === 'food' ? '食品代销签收' : item === 'essentials' ? '日用品代销签收' : '民生商品代销签收'
+  recordMove(state, kind, cargoAccount(from, item), cargoAccount(to, item), 0,
     { place: to, origin: from, units, item, residentId: driver.id, driver: driver.name })
 }
 
@@ -251,11 +312,13 @@ export function settleConsignment(state, person, place, origin, item, gross, uni
   const seller = cargoAccount(place, item)
   const supplier = cargoAccount(origin, item)
   const detail = { place, origin, item, units, residentId: person.id }
-  transfer(state, seller, supplier, gross * (item === 'food' ? 0.74 : 0.78), item === 'food' ? '食品代销回款' : '日用品代销回款', detail)
-  transfer(state, seller, 'freight', gross * (item === 'food' ? 0.12 : 0.06), item === 'food' ? '冷链配送分账' : '日用品配送分账', detail)
+  const paid = transfer(state, seller, supplier, gross * (item === 'food' ? 0.74 : 0.78), item === 'food' ? '食品代销回款' : '日用品代销回款', detail)
+  const freight = transfer(state, seller, 'freight', gross * (item === 'food' ? 0.12 : 0.06), item === 'food' ? '冷链配送分账' : '日用品配送分账', detail)
+  repaySettlementCredit(state, supplier, paid * 0.07, detail)
+  repaySettlementCredit(state, 'freight', freight * 0.07, detail)
 }
 
-export function wholesaleCapacity(state, from, to, item, requested, customer, quoteOnly = false) {
+export function wholesaleCapacity(state, from, to, item, requested, customer, quoteOnly = false, guarantee = false) {
   const buyer = customer ?? cargoAccount(to, item)
   const source = cargoAccount(from, item)
   const price = wholesalePrice(item, from)
@@ -264,8 +327,11 @@ export function wholesaleCapacity(state, from, to, item, requested, customer, qu
   if (buyer === 'mobility' && item === 'vehicles') {
     return Math.min(requested, Math.max(0, balanceOf(state, buyer) - vehicleOrderingReserve) / unit)
   }
-  if (!quoteOnly && typeof buyer === 'string') borrowForSettlement(state, buyer, requested * unit)
-  const funds = balanceOf(state, buyer) + (quoteOnly ? availableSettlementCredit(state, buyer) : 0)
+  if (!quoteOnly && typeof buyer === 'string') {
+    borrowForSettlement(state, buyer, requested * unit, guarantee, { place: to, origin: from, item, units: requested })
+  }
+  const extra = quoteOnly ? availableSettlementCredit(state, buyer) + (guarantee ? guaranteeCapacity(state, buyer) : 0) : 0
+  const funds = balanceOf(state, buyer) + extra
   return Math.min(requested, funds / unit)
 }
 
@@ -274,14 +340,19 @@ export function settleWholesale(state, from, to, item, units, driver, customer) 
   const source = cargoAccount(from, item)
   const meta = { place: to, origin: from, item, units, residentId: driver?.id, driver: driver?.name, projectId: customer?.id }
   const goods = units * wholesalePrice(item, from)
+  let received = 0
   if (source === buyer) recordMove(state, '合作社内部划拨', buyer, source, 0, meta)
   else {
-    const received = transfer(state, buyer, source, goods, customer === treasury ? '保供物料采购' : '到货结算', meta)
-    const debt = ledger(state).debt
-    const returned = transfer(state, source, lender, Math.min(debt[source] ?? 0, received * 0.09), '随到货结款归还借款', meta)
-    if (returned) debt[source] = money(debt[source] - returned)
+    received = transfer(state, buyer, source, goods, customer === treasury ? '保供物料采购' : '到货结算', meta)
   }
-  return transfer(state, buyer, 'freight', goods * freightRate(item, source, buyer), '配送费', meta)
+  const freight = transfer(state, buyer, 'freight', goods * freightRate(item, source, buyer), '配送费', meta)
+  if (customer === treasury) {
+    const day = continuityActivity(state)
+    day.purchased = money(day.purchased + received + freight)
+  }
+  repaySettlementCredit(state, source, received * 0.09, meta)
+  repaySettlementCredit(state, 'freight', freight * 0.07, meta)
+  return freight
 }
 
 export function investInProject(state, owner, project, amount) {
@@ -363,15 +434,14 @@ export function settleHouseholdServices(state) {
     }
   }
   book.usage = {}
-  for (const [account, loan] of Object.entries(book.debt)) {
-    const repayment = transfer(state, account, lender, Math.min(loan, Math.max(0, balanceOf(state, account) - 55) * 0.09), '内部借款归还')
-    if (repayment) book.debt[account] = money(loan - repayment)
+  for (const account of new Set([...Object.keys(book.debt), ...Object.keys(book.guarantees ?? {})])) {
+    repaySettlementCredit(state, account, Math.max(0, balanceOf(state, account) - 55) * 0.09)
   }
   if (Math.floor(state.time / DAY_MINUTES) % 30 === 0) {
     const families = Object.values(households).flat()
     for (const account of Object.keys(startingFunds).filter(id => id !== lender)) {
       const reserve = Math.max(275, startingFunds[account] * 0.64)
-      const excess = Math.max(0, balanceOf(state, account) - reserve - (book.debt[account] ?? 0))
+      const excess = Math.max(0, balanceOf(state, account) - reserve - (book.debt[account] ?? 0) - (book.guarantees?.[account] ?? 0))
       const members = state.residents.filter(person => person.career.lastPay && state.time - person.career.lastPay.time <= DAY_MINUTES * 42
         && operatingAccount(person.career.lastPay.place) === account)
       const share = money(Math.min(16, excess * 0.42 / Math.max(1, members.length)))

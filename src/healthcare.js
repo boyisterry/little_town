@@ -85,7 +85,10 @@ export function careOffers(resident, projected, context, isOpen) {
   if (order) add(order.program, 42, order.reason, order)
   if (time >= medical.nextCheck && (needs.health < 68 || injury > 10)) add('primary', needs.health < 59 ? 32 : 20, '健康下降或近期伤情')
   if (time >= medical.nextCheck && injury >= 6 && injury <= 25) add('rehab', 23, '伤后功能恢复')
-  if (resident.pregnancy && time >= medical.nextScreen) add('maternity', 24, '孕期妇幼随访')
+  if (resident.pregnancy && time >= medical.nextScreen) {
+    add('prenatal', 28, '由社区卫生站进行孕期随访')
+    add('maternity', 24, '孕期妇幼随访')
+  }
   if (time >= medical.nextScreen && needs.health < 86 && (resident.age > 62 || resident.age < 16 && resident.kind === 'student')) {
     add('prevention', 8, '按年龄安排预防随访')
   }
@@ -164,7 +167,9 @@ export function finishCare(context, patient, id, program, staffId, minutes, summ
   if (program === 'stabilize') next = orderCause('emergency', '基层处置后开出急诊转诊')
   else if (program === 'emergency' && illness(patient)) next = orderCause('inpatient', '急诊医生建议留院观察')
   else if (program === 'testing') next = orderCause('specialist', '已出具检验报告，安排专科复诊')
-  else if ((program === 'primary' || program === 'maternity') && !prior && patient.needs.health < 57) {
+  else if (program === 'prenatal' && !prior && patient.needs.health < 60) {
+    next = orderCause('maternity', '社区随访发现需要妇幼专科评估')
+  } else if ((program === 'primary' || program === 'maternity') && !prior && patient.needs.health < 57) {
     next = orderCause('testing', '医生开出检验申请')
   } else if ((program === 'primary' || program === 'specialist') && (!prior || prior.program === program) && patient.needs.health < 76) {
     next = orderCause('pharmacy', '医生开出基础处方，可到有库存的药房领取')
@@ -175,7 +180,8 @@ export function finishCare(context, patient, id, program, staffId, minutes, summ
   else if (next) healthcare.referrals++
   medical.order = next ?? (prior?.program !== program ? prior : null)
   medical.nextCheck = state.time + (program === 'primary' ? 200 : 135)
-  if (program === 'prevention' || program === 'maternity') medical.nextScreen = state.time + DAY * 14
+  if (['prevention', 'maternity', 'prenatal'].includes(program)) medical.nextScreen = state.time + DAY * 14
+  if (program === 'prenatal' || program === 'maternity') healthcare.prenatal = (healthcare.prenatal ?? 0) + 1
   if (['emergency', 'inpatient', 'stabilize', 'rehab'].includes(program)) {
     patient.exposure.injury *= 1 - Math.min(0.43, minutes / spec.duration * 0.42)
   }

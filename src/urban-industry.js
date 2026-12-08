@@ -4,7 +4,7 @@ import { availableStock, resources, returnStock, withdraw } from './town-materia
 import { availableUtility, drawUtility } from './utility-network.js'
 import { availableReclaimed, riverCapacity, useReclaimed } from './urban-utilities.js'
 import { healthSites, medicalPrograms, medicalWarehouse } from './care-data.js'
-import { continuityReserve, householdPurchase, recordConsignment, settleConsignment, settleWholesale, wholesaleCapacity } from './town-finance.js'
+import { essentialPurchaseCapacity, householdPurchase, recordConsignment, settleConsignment, settleWholesale, wholesaleCapacity } from './town-finance.js'
 import { logSiteActivity, nightWorkRestricted } from './town-land-use.js'
 import { harborId, harborImports } from './port-data.js'
 import { certifyOutput, inspect, packLots, splitLots, withdrawLots } from './quality-control.js'
@@ -78,11 +78,20 @@ const criticalPackaging = new Set(['food_processor', 'processing_south'])
 const essentialMaintenanceServices = new Set(['energy', 'water', 'food', 'meal', 'market', 'logistics',
   'health', 'diagnostics', 'nursery', 'school', 'repair', 'order', 'rescue', 'civic'])
 const essentialMaintenancePlants = new Set(['machine_works', 'daily_factory', 'feed_mill', 'food_processor', 'processing_south', 'waste_sort'])
+const consignmentGoods = new Set(['essentials', 'clothing', 'furniture'])
+const continuityInputs = {
+  workshop_east: ['ore', 'stone', 'timber', 'parts'], machine_works: ['steel', 'scrap'],
+  daily_factory: ['timber', 'paper_pulp'], medical_store: ['medicines', 'medkits', 'devices', 'parts'],
+  materials_plant: ['timber', 'essentials'], pharma_plant: ['pharma_inputs', 'essentials'],
+  medical_factory: ['essentials', 'circuits'], device_plant: ['steel', 'parts', 'circuits'],
+  construction: ['pipes', 'fixtures'], waterworks: ['pipes'], battery_hub: ['fixtures'],
+  substation_east: ['fixtures'], substation_south: ['fixtures'],
+}
 const newTechGoods = new Set(['crude_oil', 'noble_concentrate', 'polymer', 'metal_precise', 'precision_modules', 'firmware'])
 const ungraded = new Set(['refuse', 'residue', 'organics', 'clinical_waste', 'compost', 'textiles', 'paper_recovery'])
 const routes = []
 const inventoryLimits = {}
-const maintenanceSites = Object.values(places).filter(place => !place.beds && !place.planned && place.id !== 'workshop_east'
+const maintenanceSites = Object.values(places).filter(place => !place.beds && (!place.planned || place.service === 'nursery') && place.id !== 'workshop_east'
   && ['energy', 'water', 'food', 'industry', 'technology', 'logistics', 'health', 'diagnostics', 'school', 'market', 'transport', 'rescue',
     'sanitation', 'meal', 'nursery', 'library', 'pharmacy', 'telecom', 'care'].includes(place.service))
 
@@ -143,6 +152,8 @@ for (const [from, good, target] of [['garment_factory', 'clothing', 36], ['furni
 for (const market of goodsMarkets) {
   connect(logisticsHub, market, 'clothing', 10, 76)
   connect(logisticsHub, market, 'furniture', 7, 62)
+  connect('garment_factory', market, 'clothing', 10, 71)
+  connect('furniture_works', market, 'furniture', 7, 58)
   connect(logisticsHub, market, 'toys', 2.3, 64)
   connect(market, 'waste_sort', 'textiles', 16, 67)
 }
@@ -453,8 +464,24 @@ export function industrialDemand(state, item) {
     .reduce((sum, route) => sum + Math.max(0, route.target - industryStock(state, route.to, route.item)), 0)
 }
 
-const qualifies = person => person.age >= 18 && person.age < 65 && [logisticsHub, medicalWarehouse].includes(person.work) && /货运司机/.test(person.role)
-  && person.kind === 'worker' && !person.siteTask
+const canDriveIndustrial = person => person.age >= 18 && person.age < 60 && person.kind === 'worker' && /货运司机/.test(person.role)
+const regularDriver = person => canDriveIndustrial(person) && [logisticsHub, medicalWarehouse].includes(person.work)
+const reserveGoods = new Set(['ore', 'steel', 'timber', 'parts', 'pipes', 'fixtures', 'essentials', 'medkits', 'medicines', 'pharma_inputs'])
+
+function reserveDriver(state, person, time) {
+  if (!canDriveIndustrial(person) || !places[person.work]?.foodWarehouse || person.needs.health < 38 || (person.career.skills?.driving ?? 0) < 18
+    || person.career.lastReserveFreightDay === Math.floor(time / DAY)) return false
+  return state.residents.filter(other => regularDriver(other) && other.needs.health >= 38
+    && !(other.medicalLeaveDay > Math.floor(time / DAY))).length < 2
+}
+
+function qualifies(state, person, time) {
+  return !person.siteTask && !(person.medicalLeaveDay > Math.floor(time / DAY))
+    && (regularDriver(person) || reserveDriver(state, person, time))
+}
+
+const driversRoutes = (state, person, time) => shipments(state, time)
+  .filter(route => regularDriver(person) || reserveGoods.has(route.item))
 const atSite = (person, id) => person.mode === 'idle' && person.location === id
   && Math.hypot(person.x - places[id].x, person.z - places[id].z) < Math.max(places[id].width, places[id].depth) / 2 + 8
 
@@ -462,10 +489,19 @@ function essentialMaintenance(place) {
   return essentialMaintenanceServices.has(places[place].service) || essentialMaintenancePlants.has(place)
 }
 
-function municipalSupply(state, item, place, stocked, payable) {
-  if (payable >= 1 || state.urban.budget <= continuityReserve + 4) return false
-  if (item === 'essentials') return criticalPackaging.has(place) && stocked < 3
-  return item === 'parts' && stocked < 1 && essentialMaintenance(place) && state.urban.assets[place].condition < 55
+function continuityOrder(state, item, place, stocked) {
+  if (item === 'essentials' && criticalPackaging.has(place)) return stocked < 3
+  if (item === 'parts' && essentialMaintenance(place)) return stocked < 1.5 && state.urban.assets[place].condition < 67
+  if (continuityInputs[place]?.includes(item)) return stocked < 3
+  return ['medicines', 'medkits'].includes(item) && Boolean(healthSites[place]) && stocked < 1.5
+}
+
+function publicOrder(state, from, to, item, stocked, units, ordinary) {
+  if (ordinary >= 1 || !continuityOrder(state, item, to, stocked)) return 0
+  const emergency = item === 'essentials' && criticalPackaging.has(to)
+    || item === 'parts' && state.urban.assets[to].condition < 55
+    || ['pipes', 'fixtures', 'medicines', 'medkits'].includes(item)
+  return emergency ? essentialPurchaseCapacity(state, from, to, item, Math.min(4, units)) : 0
 }
 
 function shipments(state, time) {
@@ -492,23 +528,25 @@ function shipments(state, time) {
       && industryStock(state, to, 'toys') < 0.5
     const units = Math.min(maxCargo, stock, room, item === 'vehicles' ? 3 : toyMaterials && toysOut ? 3 : Infinity)
     if (units < (item === 'vehicles' ? 1 : item === 'refuse' || item === 'residue' ? 2 : restockToys && toysOut ? 0.55 : 1.4)) return []
-    const payable = wholesaleCapacity(state, from, to, item, units, undefined, true)
-    const canConsign = item === 'essentials' && goodsMarkets.includes(to) && balance < 3
-    if (payable < (item === 'vehicles' ? 1 : epsilon) && !canConsign && !municipalSupply(state, item, to, balance, payable)) return []
+    const guaranteedOrder = continuityOrder(state, item, to, balance)
+    const payable = wholesaleCapacity(state, from, to, item, units, undefined, true, guaranteedOrder)
+    const canConsign = consignmentGoods.has(item) && goodsMarkets.includes(to) && balance < 3
+    if (payable < (item === 'vehicles' ? 1 : epsilon) && !canConsign && !publicOrder(state, from, to, item, balance, units, payable)) return []
     const maintenanceUrgency = item === 'parts' && balance + incoming < 1.4 && essentialMaintenance(to)
       ? Math.max(0, 65 - assets[to].condition) * 2.2 : 0
+    const packagingUrgency = item === 'essentials' && criticalPackaging.has(to) && balance + incoming < 0.7 ? 52 : 0
     return [{ ...route, units: item === 'vehicles' ? Math.floor(units) : units,
       priority: weight + (item === 'refuse' ? Math.min(25, stock) : Math.min(32, 32 * room / target))
         + (item === 'essentials' && goodsMarkets.includes(to) && balance < 1 ? 16 : 0)
+        + (guaranteedOrder ? 13 : 0) + (canConsign && balance < 0.8 ? 8 : 0)
         + (restockToys ? toysOut ? 35 : 9 : 0) + (toyMaterials && toysOut ? 27 : 0)
-        + (item === 'parts' && assets[to].condition < 63 ? 22 : 0) + maintenanceUrgency }]
+        + (item === 'parts' && assets[to].condition < 63 ? 22 : 0) + maintenanceUrgency + packagingUrgency }]
   })
 }
 
 export function industryOffers(state, person, time = state.time) {
-  if (!qualifies(person) || state.urban.industry.claims[person.id] || state.urban.food.claims[person.id]
-    || person.medicalLeaveDay > Math.floor(time / DAY)) return []
-  return shipments(state, time).sort((a, b) => {
+  if (!qualifies(state, person, time) || state.urban.industry.claims[person.id] || state.urban.food.claims[person.id]) return []
+  return driversRoutes(state, person, time).sort((a, b) => {
     const effective = route => route.priority - Math.hypot(places[route.from].x - person.x, places[route.from].z - person.z) * 0.09
     return effective(b) - effective(a)
   }).slice(0, 3).map(route => ({
@@ -520,13 +558,13 @@ export function industryOffers(state, person, time = state.time) {
 
 export function claimIndustry(state, person, option, time = state.time) {
   const { claims } = state.urban.industry
-  if (!qualifies(person) || claims[person.id] || state.urban.food.claims[person.id]) return null
-  const route = shipments(state, time).find(item => item.id === option.industryRoute)
+  if (!qualifies(state, person, time) || claims[person.id] || state.urban.food.claims[person.id]) return null
+  const route = driversRoutes(state, person, time).find(item => item.id === option.industryRoute)
   if (!route) return null
   const trucks = new Set(Object.values(claims).map(claim => claim.truck))
   let truck = 1
   while (trucks.has('industry-' + truck)) truck++
-  return claims[person.id] = { ...route, truck: 'industry-' + truck, cargo: 0 }
+  return claims[person.id] = { ...route, truck: 'industry-' + truck, cargo: 0, reserve: !regularDriver(person) }
 }
 
 export function loadIndustry(state, person, summarized = false, time = state.time) {
@@ -551,11 +589,13 @@ export function deliverIndustry(context, person, summarized = false, time = cont
   const stocked = industryStock(state, claim.to, claim.item)
   const room = inventoryLimits[claim.to][claim.item] - stocked
   const requested = Math.min(claim.cargo, Math.max(0, room))
-  let payable = wholesaleCapacity(state, claim.from, claim.to, claim.item, requested)
-  const publicPurchase = municipalSupply(state, claim.item, claim.to, stocked, payable)
-  if (publicPurchase) payable = Math.min(4, requested)
+  const ordinary = wholesaleCapacity(state, claim.from, claim.to, claim.item, requested, undefined, true)
+  const townOrder = publicOrder(state, claim.from, claim.to, claim.item, stocked, requested, ordinary)
+  const publicPurchase = townOrder > epsilon
+  const payable = publicPurchase ? townOrder : wholesaleCapacity(state, claim.from, claim.to, claim.item, requested, undefined, false,
+    continuityOrder(state, claim.item, claim.to, stocked))
   const paidUnits = claim.item === 'vehicles' ? Math.floor(payable) : payable
-  const consigned = claim.item === 'essentials' && goodsMarkets.includes(claim.to) && stocked + paidUnits < 3
+  const consigned = consignmentGoods.has(claim.item) && goodsMarkets.includes(claim.to) && stocked + paidUnits < 3
     ? Math.min(12, requested - paidUnits) : 0
   const amount = paidUnits + consigned
   if (amount <= epsilon) {
@@ -579,7 +619,8 @@ export function deliverIndustry(context, person, summarized = false, time = cont
   const check = !ungraded.has(claim.item) && inspect(state, 'arrival', { place: claim.to, item: claim.item, units: amount, person,
     time, reason: '到场复核、签收并结算', batches: lots.map(lot => lot.id), sources: [claim.from, ...lots.flatMap(lot => lot.sources)] })
   const receipt = { residentId: person.id, name: person.name, from: claim.from, to: claim.to, item: claim.item, amount, time, summarized,
-    publicPurchase, consigned, checkId: check?.id, batches: check ? lots.map(lot => lot.id) : [] }
+    publicPurchase, consigned, reserve: Boolean(claim.reserve), checkId: check?.id, batches: check ? lots.map(lot => lot.id) : [] }
+  if (claim.reserve) person.career.lastReserveFreightDay = Math.floor(time / DAY)
   industry.receipts.unshift(receipt)
   industry.deliveryRecords[claim.id] = receipt
   logSiteActivity(state, claim.from, 9, time)
@@ -599,11 +640,12 @@ export function cancelIndustry(state, person, lost = false) {
 
 export function runDailyIndustryFreight(context, workers, budgets, routeDistance, time, positions) {
   const { state } = context
-  const drivers = workers.filter(person => qualifies(person) && !state.urban.food.claims[person.id] && (budgets.get(person.id) ?? 0) > 45)
+  const drivers = workers.filter(person => qualifies(state, person, time) && !state.urban.food.claims[person.id] && (budgets.get(person.id) ?? 0) > 45)
+    .sort((a, b) => Number(regularDriver(b)) - Number(regularDriver(a)))
   if (!drivers.length) return
   for (const person of drivers) {
     const origin = positions.get(person.id) ?? person.home
-    const route = shipments(state, time).map(candidate => ({
+    const route = driversRoutes(state, person, time).map(candidate => ({
       ...candidate, travel: routeDistance(origin, candidate.from) / 4.6 + routeDistance(candidate.from, candidate.to) / 6.2 + 22,
     })).filter(candidate => candidate.travel <= budgets.get(person.id))
       .sort((a, b) => b.priority - a.priority - (b.travel - a.travel) * 0.24)[0]
