@@ -1,15 +1,15 @@
-import { districts, places, roadSegments, segmentAt } from './world-data.js'
+import { districts, drivingMinutes, places, roadSegments, routeBetween, segmentAt } from './world-data.js'
 import { DAY_MINUTES, RETIREMENT_AGE, calendarAt } from './demographic-rates.js'
 import { setMood } from './population.js'
 import { createEconomy, productionSites, securityCondition } from './town-economy.js'
-import { initProjectWork } from './project-work.js'
-import { ageNetwork, availableUtility, createNetworks, repairUtility, utilityConnection, utilityFault } from './utility-network.js'
+import { initProjectWork, projectTrades } from './project-work.js'
+import { ageNetwork, availableUtility, commissionExtension, createNetworks, drawDispersedWater, extensionPlan, repairUtility, utilityConnection, utilityFault, waterPoints } from './utility-network.js'
 import { createFoodChain, foodAmount, foodDemand, pantryAmount } from './food-chain.js'
-import { closeProjectFunds, constructionReserve, createFinance, investInProject, payReserveRepair, spendTownFunds } from './town-finance.js'
+import { closeProjectFunds, constructionReserve, createFinance, investInProject, openEnterprise, payReserveRepair, spendTownFunds } from './town-finance.js'
 import { createInfrastructure } from './urban-utilities.js'
 import { createIndustry, industryStock, landfillCapacity, receiveIndustryGoods, useGoods } from './urban-industry.js'
 import { createHealthcare } from './healthcare.js'
-import { createLandUse, industrialLandUse, nightWorkRestricted, nuisanceAt, zoningCheck } from './town-land-use.js'
+import { createLandUse, industrialLandUse, nightWorkRestricted, nuisanceAt, residentialSiteAllowed, zoningCheck } from './town-land-use.js'
 import { createQualityControl } from './quality-control.js'
 import { createHarbor } from './harbor.js'
 import { createDigitalServices } from './digital-services.js'
@@ -17,6 +17,7 @@ import { createLabor } from './career-market.js'
 import { createJustice } from './civic-offenses.js'
 import { minimumHomeCondition } from './population-policy.js'
 import { canTeach, nurseryCapacity, nurserySites, nurseryTravelLimit } from './family-care.js'
+import { registerFireDisplacement } from './emergency-housing.js'
 
 const lots = Object.values(places)
 const weatherTypes = {
@@ -31,25 +32,28 @@ const outdoor = new Set(['park', 'market', 'food', 'forestry', 'mining'])
 const waterDependent = new Set(['meal', 'nursery', 'care', 'school'])
 const powerDependent = new Set(['meal', 'nursery', 'care', 'library'])
 const essentialSites = new Set([...productionSites, 'order_station', 'food_depot', 'coldstore_south', 'medical_store', 'battery_hub', 'freight_hub', 'fire_station'])
+const openingDistricts = new Set(['center', 'north', 'west', 'east', 'south', 'watershed', 'industry'])
 const projectNames = { home: '住宅扩建', 'home-repair': '住宅修缮', school: '校区扩建', nursery: '社区托育', health: '健康设施', care: '社区照护',
-  renovation: '存量改造', business: '商铺建设', park: '公共空间改造' }
+  renovation: '存量改造', business: '商铺建设', park: '公共空间改造', connection: '入户管线建设' }
 const choose = (array, random) => array[Math.floor(random() * array.length)]
 const running = (project) => project.status === 'building'
-const budgetOf = (kind) => ({ home: 203, 'home-repair': 52, school: 252, nursery: 134, health: 218, care: 166, renovation: 112, business: 126, park: 55 }[kind] ?? 150)
+const budgetOf = (kind) => ({ home: 203, 'home-repair': 52, school: 252, nursery: 134, health: 218, care: 166, renovation: 112, business: 126, park: 55, connection: 45 }[kind] ?? 150)
 const homeRepairThreshold = 54
 const planningMinutes = { survey: 32, review: 24 }
 const dayOf = time => Math.floor(time / DAY_MINUTES)
 
-export function constructionConnection(place, kind) {
-  if (!utilityConnection('power', place)) return '待接电'
-  if (!['renovation', 'park'].includes(kind) && !utilityConnection('water', place)) return '待接水'
+export function constructionConnection(place, kind, state) {
+  if (state?.urban.assets[place]?.fireDamage?.active) return '消防处置中'
+  if (kind === 'connection') return state && extensionPlan(state, place) ? '' : '无可接入的干线'
+  if (!utilityConnection('power', place, state)) return '待接电'
+  if (!['renovation', 'park'].includes(kind) && !utilityConnection('water', place, state)) return '待接水'
   return ''
 }
 
-function constructionSlotsFull(urban, kind) {
+function constructionSlotsFull(state, kind) {
   const housing = kind === 'home-repair'
-  return urban.projects.filter(project => running(project) && (project.kind === 'home-repair') === housing
-    && utilityConnection('power', project.place)).length >= (housing ? 1 : 2)
+  return state.urban.projects.filter(project => running(project) && (project.kind === 'home-repair') === housing
+    && utilityConnection('power', project.extension?.staging ?? project.place, state)).length >= (housing ? state.urban.planning.homeRepairSlots ?? 1 : 2)
 }
 
 function interval(random, base, min = 35) {
@@ -60,22 +64,26 @@ export function createUrban(time, random) {
   const economy = createEconomy()
   return {
     assets: Object.fromEntries(lots.map(place => [place.id, {
-      active: !place.planned, level: 1, condition: place.planned ? 100 : place.newlyCommissioned ? 88 : 52 + Math.round(random() * 42),
+      active: !place.planned, level: 1, condition: place.planned ? 100 : place.newlyCommissioned || place.urbanExtension ? 88 : 52 + Math.round(random() * 42),
       capacity: place.beds || place.capacity || 0, ownerId: null,
     }])),
     utilities: Object.fromEntries(Object.values(districts).map(district => [district.id, {
-      condition: district.id === 'west' ? 47 : 62 + Math.round(random() * 28),
+      condition: district.id === 'west' ? 47 : openingDistricts.has(district.id) ? 62 + Math.round(random() * 28) : 82,
       off: false,
     }])),
     budget: 745, finance: createFinance(), planning: { proposals: [] }, projects: [], incidents: [], archive: [],
     economy, network: createNetworks(), food: createFoodChain(economy.stock.food, time),
-    infrastructure: createInfrastructure(), industry: createIndustry(), healthcare: createHealthcare(), landUse: createLandUse(),
-    quality: createQualityControl(), harbor: createHarbor(), digital: createDigitalServices(), labor: createLabor(), justice: createJustice(),
+    infrastructure: createInfrastructure(time), industry: createIndustry(), healthcare: createHealthcare(), landUse: createLandUse(),
+    quality: createQualityControl(), harbor: createHarbor(time), digital: createDigitalServices(), labor: createLabor(), justice: createJustice(),
     weather: { kind: 'clear', ...weatherTypes.clear, until: time + 185 + random() * 235 },
     nextTrafficAt: time + 110 + random() * 260, nextPipeAt: time + 170 + random() * 420,
-    nextPowerAt: time + 900 + random() * 780,
+    nextPowerAt: time + 900 + random() * 780, nextFireAt: time + 170 * DAY_MINUTES,
     blocked: [], revision: 0, nextId: 1, trafficIndex: 0, lastFundingDay: -99,
   }
+}
+
+export function weatherExposed(place) {
+  return outdoor.has(place.service) && !place.sheltered
 }
 
 export function operational(state, id, time = state.time) {
@@ -83,14 +91,14 @@ export function operational(state, id, time = state.time) {
   if (!place || !state.urban.assets[id]?.active) return false
   const hour = (time % DAY_MINUTES) / 60
   if (hour < place.hours[0] || hour >= place.hours[1]) return false
-  if (place.beds) return true
+  if (place.beds) return !state.urban.assets[id].fireDamage
   if (nightWorkRestricted(state, id, time)) return false
   const { weather } = state.urban
   if (id === 'wetland_park' && state.urban.infrastructure.river.stormwater > 225) return false
   if (state.urban.assets[id].condition < 30 && !essentialSites.has(id) && !['health', 'repair', 'market'].includes(place.service)) return false
   if (waterDependent.has(place.service) && availableUtility(state, 'water', id) < 0.025) return false
   if (powerDependent.has(place.service) && availableUtility(state, 'power', id) < 0.025) return false
-  return !(weather.kind === 'storm' && outdoor.has(place.service) && !place.sheltered)
+  return !(weather.kind === 'storm' && weatherExposed(place))
 }
 
 export function currentEnvironment(state, resident, place = resident.mode === 'idle' ? resident.location : resident.home, household = resident) {
@@ -139,16 +147,31 @@ export function announceIncident(context, type, payload = {}) {
   const { state, random, record } = context
   const urban = state.urban
   const repair = type === 'pipe' || type === 'power'
+  const fire = type === 'fire'
   if (urban.incidents.some(event => event.type === type && (!repair || !payload.edge && !payload.district))) return null
-  if (type !== 'traffic' && !repair) return null
+  if (type !== 'traffic' && !repair && !fire) return null
   const utility = type === 'pipe' ? 'water' : type === 'power' ? 'power' : null
-  const kind = type === 'pipe' ? '管网故障' : type === 'power' ? '电网故障' : '交通事故'
+  const kind = type === 'pipe' ? '管网故障' : type === 'power' ? '电网故障' : fire ? '住宅火情' : '交通事故'
   let segment
   let place
   let affected
+  let evacuees
   let trafficPoint
   let impact
-  if (repair) {
+  if (fire) {
+    const occupied = new Set(state.residents.map(person => person.home))
+    const sites = lots.filter(site => site.beds && occupied.has(site.id) && urban.assets[site.id].active && !urban.assets[site.id].fireDamage
+      && (!payload.district || site.district === payload.district)
+      && (!payload.natural || urban.assets[site.id].condition < 52 || urban.weather.kind === 'heat'))
+    place = payload.place ? sites.find(site => site.id === payload.place) : choose(sites, random)
+    if (!place) return null
+    const asset = urban.assets[place.id]
+    asset.condition = Math.max(22, Math.min(31, asset.condition - 29))
+    asset.fireDamage = { active: true, since: state.time }
+    segment = segmentAt(place.roadAccess)
+    evacuees = state.residents.filter(person => person.home === place.id)
+    for (const resident of evacuees) setMood(resident, -9, 26, '住处发生火情，需要疏散和临时安置')
+  } else if (repair) {
     impact = utilityFault(state, utility, payload.district, payload.edge)
     if (!impact) return null
     place = impact.place
@@ -184,8 +207,6 @@ export function announceIncident(context, type, payload = {}) {
     trafficPoint = { x, z }
     place = lots.filter(item => urban.assets[item.id].active)
       .reduce((nearest, item) => Math.hypot(item.x - x, item.z - z) < Math.hypot(nearest.x - x, nearest.z - z) ? item : nearest)
-    urban.blocked.push(segment.id)
-    urban.revision += 1
     if (affected) {
       const injury = 7 + random() * (urban.weather.severity > 0.5 ? 34 : 20)
       affected.needs.health = Math.max(10, affected.needs.health - injury)
@@ -197,26 +218,32 @@ export function announceIncident(context, type, payload = {}) {
       context.milestone(affected, '意外受伤', `在${place.name}附近受伤，需要暂停部分工作或学业并休养。`)
     }
   }
+  if (segment && !urban.blocked.includes(segment.id)) {
+    urban.blocked.push(segment.id)
+    urban.revision++
+  }
   const { x, z } = trafficPoint ?? impact?.point ?? place.roadAccess
   const incident = {
     id: `incident-${urban.nextId++}`, type, x, z, place: place.id, district: place.district,
-    title: `${impact ? impact.line.name : place.name + '路段'} · ${kind}`,
+    title: `${impact ? impact.line.name : fire ? place.name : place.name + '路段'} · ${kind}`,
     start: state.time, until: state.time + (repair ? 215 + random() * 150 : 50 + random() * 60),
-    segmentId: segment?.id ?? null, labor: 0, goal: repair ? 118 : 42,
-    affected: affected ? [affected.id] : [],
+    segmentId: segment?.id ?? null, labor: 0, goal: repair ? 118 : fire ? 105 : 42,
+    affected: fire ? evacuees.map(person => person.id) : affected ? [affected.id] : [],
     witnesses: [], dispatched: [], responded: [], reportedBy: null,
-    networkEdge: impact?.line.id, affectedLots: impact?.lots, affectedDistricts: impact?.districts,
-    detail: impact ? `${impact.lots.length} 处接入点中断${type === 'pipe' ? '供水' : '供电'}，等候技工到场和备件。`
+    networkEdge: impact?.line.id, affectedLots: fire ? [place.id] : impact?.lots, affectedDistricts: fire ? [place.district] : impact?.districts,
+    detail: fire ? `${evacuees.length} 位住户需要可达的临时床位。消防员必须到场并使用可用消防水。`
+      : impact ? `${impact.lots.length} 处接入点中断${type === 'pipe' ? '供水' : '供电'}，等候技工到场和备件。`
       : '一段车道暂停通行，私家车重新规划路线，公交降速通行。',
   }
   urban.incidents.unshift(incident)
+  if (fire) registerFireDisplacement(state, incident)
   if (affected) affected.exposure.incidentId = incident.id
   record('incident', incident.title, incident.detail, incident.affected, { incidentId: incident.id })
   context.onIncident?.(incident, Boolean(payload.summarized))
   return incident
 }
 
-function resolveIncident(context, incident) {
+function resolveIncident(context, incident, availableMinutes) {
   const { state, record } = context
   const urban = state.urban
   const crew = Object.keys(incident.laborBy ?? {})
@@ -226,35 +253,55 @@ function resolveIncident(context, incident) {
       crew: crew.map(id => ({ id, name: state.residents.find(person => person.id === id)?.name ?? id })),
       parts: incident.partsUsed ? (incident.type === 'pipe' ? '管线' : '设备') : null,
       supplied: incident.partProof ?? null,
+      availableMinutes,
     })
-  } else {
+  } else if (incident.segmentId && !urban.incidents.some(other => other !== incident && other.segmentId === incident.segmentId && other.labor < other.goal)) {
     urban.blocked = urban.blocked.filter(id => id !== incident.segmentId)
     urban.revision += 1
+  }
+  if (incident.type === 'fire') {
+    const damage = urban.assets[incident.place].fireDamage
+    if (damage) damage.active = false
   }
   urban.archive.unshift({ ...incident, resolved: state.time })
   if (urban.archive.length > 28) urban.archive.pop()
   spendTownFunds(state, 'emergency', incident.labor * 0.005 + (incident.partsUsed ? 0.65 : 0))
-  const title = incident.type === 'pipe' ? '管线恢复连接' : incident.type === 'power' ? '电网恢复连接' : '道路已恢复通行'
-  record('incident', title,
-    `${incident.title}处理完毕，受影响服务恢复。`, Object.keys(incident.laborBy ?? {}), { incidentId: incident.id })
+  const roadClosed = incident.segmentId && urban.blocked.includes(incident.segmentId)
+  const title = incident.type === 'pipe' ? '管线恢复连接' : incident.type === 'power' ? '电网恢复连接'
+    : incident.type === 'fire' ? '住宅火情已控制' : roadClosed ? '交通工单完成' : '道路已恢复通行'
+  const detail = incident.type === 'fire' ? '须有可通行的返家路线，且住宅修缮验收、水电可用后才能返家。'
+    : incident.networkEdge ? '故障线路已修复，实际供给还取决于源站库存和沿线容量。'
+    : roadClosed ? '此路段仍有其他封闭原因。' : `${incident.title}处理完毕。`
+  record('incident', title, detail, crew, { incidentId: incident.id })
 }
 
 export function canRepairIncident(person, type) {
   if (person.age < 18 || person.age >= RETIREMENT_AGE || person.kind === 'retired') return false
   const service = places[person.work]?.service
   const utilityQualification = (person.career?.skills?.utility ?? 0) >= 32
+  if (type === 'fire') return service === 'rescue' && /消防救援员/.test(person.role)
   if (type === 'power') return utilityQualification || service === 'energy' || service === 'repair' && /工程师|机械技师/.test(person.role)
   if (type === 'pipe') return utilityQualification || service === 'repair' || service === 'water'
   return service === 'repair' || service === 'order' || service === 'rescue'
 }
 
-export function repairSupply(state, incident) {
+export const repairVanSpeed = 4.65
+
+export function repairDriveTime(state, from, to) {
+  return drivingMinutes(routeBetween(from, to, 'car', new Set(state.urban.blocked)), repairVanSpeed, state.urban.weather.speed)
+}
+
+export function repairSupply(state, incident, from) {
   if (!incident?.networkEdge) return null
   const item = incident.type === 'pipe' ? 'pipes' : 'fixtures'
   const preferred = incident.type === 'pipe' ? 'waterworks' : 'battery_hub'
-  const source = [...new Set([incident.place, preferred, ...repairDepots])].find(id => repairDepots.has(id)
+  const depots = [...new Set([incident.place, preferred, ...repairDepots])].filter(id => repairDepots.has(id)
     && state.urban.assets[id]?.active && industryStock(state, id, item) >= repairKit)
-  return source ? { source, item } : null
+  if (from == null) return depots.length ? { source: depots[0], item } : null
+  const [closest] = depots.map(source => ({ source, item,
+    minutes: repairDriveTime(state, from, source) + repairDriveTime(state, source, incident) }))
+    .filter(depot => Number.isFinite(depot.minutes)).sort((a, b) => a.minutes - b.minutes)
+  return closest ?? null
 }
 
 export const repairKit = 0.65
@@ -294,7 +341,16 @@ export function addRepairLabor(context, id, person, minutes, summarized = false)
     person.repairPart = null
     event.partsUsed = true
   }
-  const worked = Math.min(minutes, event.goal - event.labor)
+  let worked = Math.min(minutes, event.goal - event.labor)
+  if (event.type === 'fire') {
+    const source = [event.place, ...waterPoints.filter(site => Math.hypot(places[site].x - event.x, places[site].z - event.z) <= 65)]
+      .find(site => availableUtility(state, 'water', site) >= 0.06)
+    if (!source) return 0
+    const water = drawDispersedWater(state, source, worked * 0.14)
+    worked = water / 0.14
+    event.waterUsed = (event.waterUsed ?? 0) + water
+    event.waterSource = source
+  }
   if (worked <= 0) return 0
   event.laborBy ??= {}
   event.laborBy[person.id] = (event.laborBy[person.id] ?? 0) + worked
@@ -309,25 +365,27 @@ function fund(context, place, kind, reason, ownerId = null, planning = null) {
   const { state, record } = context
   const urban = state.urban
   const funds = budgetOf(kind)
-  if (constructionConnection(place.id, kind) || constructionSlotsFull(urban, kind)) return null
+  if (constructionConnection(place.id, kind, state) || constructionSlotsFull(state, kind)) return null
   const use = industrialLandUse(place)
   if (use && !urban.assets[place.id].active && !zoningCheck(state, place.id, use).allowed) return null
   if (urban.projects.some(project => running(project) && project.place === place.id)) return null
   if (!ownerId && urban.budget < funds + constructionReserve) return null
   const owner = ownerId && context.lookup?.(ownerId)
-  if (ownerId && (!owner || owner.career.savings < funds)) return null
-  const goal = { home: 39000, 'home-repair': 7800, school: 47000, nursery: 16800, health: 41000, care: 32500, renovation: 26000, park: 6900, business: 23000 }[kind]
+  if (ownerId && (!owner || owner.career.savings < funds + 24)) return null
+  const goal = { home: 39000, 'home-repair': 7800, school: 47000, nursery: 16800, health: 41000, care: 32500, renovation: 26000,
+    park: 6900, business: 23000, connection: 3900 }[kind]
   const project = {
     id: `project-${urban.nextId++}`, place: place.id, kind, name: place.name,
     title: kind === 'park' ? '白鹭公园新步道' : `${place.name} · ${projectNames[kind]}`,
     district: place.district, reason, funds, ownerId, progress: 0, goal, labor: 0,
     start: state.time, completedAt: null, status: 'building', escrow: 0, landMitigation: Boolean(planning?.landMitigation),
+    extension: kind === 'connection' ? extensionPlan(state, place.id) : null,
   }
   initProjectWork(project)
   if (!ownerId) {
     project.planning = planning
     spendTownFunds(state, 'projects', funds, project, { place: place.id, projectId: project.id })
-  } else investInProject(state, owner, project, funds)
+  } else investInProject(state, owner, project, funds + 24)
   urban.projects.unshift(project)
   if (urban.projects.length > 36 && urban.projects.at(-1).status === 'complete') urban.projects.pop()
   const authors = planning ? [planning.survey.residentId, planning.approval.residentId] : ownerId ? [ownerId] : []
@@ -339,7 +397,8 @@ function fund(context, place, kind, reason, ownerId = null, planning = null) {
 export function openBusiness(context, person) {
   const urban = context.state.urban
   const candidates = lots.filter(place => place.privateLot && !urban.assets[place.id].active
-    && !constructionConnection(place.id, 'business')
+    && !urban.finance.ledger.enterprises?.[place.id]
+    && !constructionConnection(place.id, 'business', context.state)
     && !urban.projects.some(project => running(project) && project.place === place.id))
   if (urban.projects.some(project => running(project) && project.ownerId === person.id)) return false
   const lot = candidates.find(place => place.district === places[person.home].district) ?? candidates[0]
@@ -352,11 +411,18 @@ export function openBusiness(context, person) {
 export function commission(context, project) {
   const { state, record, lookup, milestone } = context
   const asset = state.urban.assets[project.place]
+  if (asset.fireDamage?.active) return
   const place = places[project.place]
   project.status = 'complete'
   project.completedAt = state.time
   project.progress = 1
   closeProjectFunds(state, project, project.ownerId ? lookup(project.ownerId) : null)
+  if (project.extension) {
+    commissionExtension(state, project)
+    state.urban.revision += 1
+    record('project', `接通 · ${place.name}`, '入户管线完成实体安装及验收，供给受原干线和入户线路容量限制。', [], { projectId: project.id })
+    return
+  }
   if (!asset.active) asset.initialBuild = project
   if (project.kind === 'renovation') {
     if (asset.level < 3 && asset.capacity > 0) asset.capacity = Math.ceil(asset.capacity * 1.18)
@@ -370,18 +436,19 @@ export function commission(context, project) {
   }
   asset.active = true
   asset.condition = project.kind === 'home-repair' ? 75 : 97
+  if (project.kind === 'home-repair') delete asset.fireDamage
   state.urban.revision += 1
   if (project.ownerId) {
     const owner = lookup(project.ownerId)
     if (owner) {
       asset.ownerId = owner.id
+      openEnterprise(state, place.id, owner)
       setMood(owner, 18, 8, '自己的商铺开业了')
       context.scheduleOwnership?.(owner, project.place)
       milestone(owner, '商铺验收', `${place.name}通过验收，开始安排营业岗位。`)
     }
   }
   if (place.beds && project.kind === 'home') context.rehouse(project.place)
-  if (project.kind === 'school') context.enroll?.(project.place)
   record('project', `启用 · ${project.title}`, project.kind === 'home-repair' ? '修缮通过验收，原有住房名额维持不变。' : project.kind === 'renovation'
     ? `设施升级到 ${asset.level} 级，可承载 ${asset.capacity} 人。`
     : place.beds ? `新增 ${asset.capacity} 个居住名额。` : '设施已纳入居民的目的地和工作地点。', [], { projectId: project.id })
@@ -396,6 +463,7 @@ export function refreshPlanning(state) {
   const occupancy = {}
   const youngHouseholds = new Map()
   const nurseryStaff = {}
+  const trades = { engineer: 0, builder: 0, installer: 0 }
   for (const person of state.residents) {
     const load = districtLoad[places[person.home].district]
     occupancy[person.home] = (occupancy[person.home] ?? 0) + 1
@@ -403,22 +471,28 @@ export function refreshPlanning(state) {
     if (places[person.work]?.service === 'nursery' && canTeach(person) && person.needs.health >= 38) {
       nurseryStaff[person.work] = (nurseryStaff[person.work] ?? 0) + 1
     }
+    if (person.work === 'construction' && person.needs.health >= 38 && !(person.medicalLeaveDay > dayOf(state.time))) {
+      for (const trade of projectTrades(person)) if (Object.hasOwn(trades, trade)) trades[trade]++
+    }
     load.people += 1
     load.pupils += person.age >= 6 && person.age < 18 ? 1 : 0
     load.senior += person.age >= 65 ? 1 : 0
   }
+  let homesNeedingRepair = 0
   for (const place of lots) {
     const asset = urban.assets[place.id]
     if (!asset.active) continue
     const load = districtLoad[place.district]
     if (place.beds) {
       load.beds += asset.capacity
-      if (asset.condition >= minimumHomeCondition && !constructionConnection(place.id, 'home-repair')) {
+      if (occupancy[place.id] && asset.condition < minimumHomeCondition && !asset.fireDamage?.active) homesNeedingRepair++
+      if (!asset.fireDamage && asset.condition >= minimumHomeCondition && !constructionConnection(place.id, 'home-repair', state)) {
         load.readyBeds += Math.max(0, asset.capacity - (occupancy[place.id] ?? 0) - 1)
       }
     }
     if (['school', 'care', 'health'].includes(place.service)) load[place.service] += asset.capacity
   }
+  urban.planning.homeRepairSlots = homesNeedingRepair >= 5 && trades.engineer >= 2 && trades.builder >= 3 && trades.installer >= 2 ? 2 : 1
   const proposals = []
   const activeNurseries = nurserySites.filter(place => urban.assets[place.id].active)
   const near = (from, to) => Math.hypot(from.x - to.x, from.z - to.z)
@@ -433,6 +507,14 @@ export function refreshPlanning(state) {
     const asset = urban.assets[place.id]
     const load = districtLoad[place.district]
     if (place.privateLot || urban.projects.some(project => running(project) && project.place === place.id)) continue
+    const occupied = occupancy[place.id] ?? 0
+    const housingGap = load.readyBeds < Math.max(4, Math.ceil(load.people * 0.06))
+    if (asset.fireDamage?.active) continue
+    if (place.beds && (occupied || !asset.active && housingGap && load.people > 8 && residentialSiteAllowed(state, place)) && extensionPlan(state, place.id)) {
+      add(place, 'connection', occupied ? 117 + occupied : 75,
+        occupied ? `这里有 ${occupied} 位居民，入户水电需要接入现有干线。` : '本区合格住房余量不足，须先给候选住区修建入户管线。')
+      continue
+    }
     if (urban.landUse.restrictions[place.id] > state.time && !urban.landUse.protections[place.id]) {
       add(place, 'renovation', 101, '邻近街坊已联名反映扰民，安排隔声、除尘和装卸场地改造。', true)
       continue
@@ -448,10 +530,8 @@ export function refreshPlanning(state) {
       continue
     }
     if (asset.active && place.beds && asset.condition < homeRepairThreshold) {
-      const occupied = occupancy[place.id] ?? 0
-      const shortage = load.readyBeds < Math.max(4, Math.ceil(load.people * 0.06))
-      const score = 42 + (homeRepairThreshold - asset.condition) * 0.7 + Math.min(12, occupied * 0.42)
-        + (shortage ? 19 : 0) + (youngHouseholds.has(place.id) ? 12 : 0)
+      const score = 42 + (homeRepairThreshold - asset.condition) * 0.7 + Math.min(12, occupied * 0.42) + (asset.fireDamage ? 48 : 0)
+        + (housingGap ? 19 : 0) + (youngHouseholds.has(place.id) ? 12 : 0)
       add(place, 'home-repair', score,
         `住宅状况 ${Math.round(asset.condition)}%，住有 ${occupied} 人，本区有 ${load.readyBeds} 个符合验收的可用床位。`)
       continue
@@ -473,7 +553,17 @@ export function refreshPlanning(state) {
         continue
       }
     }
+    if (place.service === 'pharmacy' && asset.active && asset.condition < 48) {
+      add(place, 'renovation', 67 + (48 - asset.condition) * 1.25,
+        '药房状态影响处方履约，需更换供给设备并通过营业验收。')
+      continue
+    }
     if (place.planned && !asset.active) {
+      if (place.beds && !residentialSiteAllowed(state, place)) continue
+      if (place.surveyCandidate && housingGap && load.people > 8) {
+        add(place, 'home', 58 + Math.min(load.people / 20, 9), `现有住宅合格空位仅 ${load.readyBeds} 个，沿街勘查入户地块。`)
+        continue
+      }
       const [score, reason] = {
         home: [(load.people / Math.max(1, load.beds) - 0.75) * 285, `${districts[place.district].name}现有 ${load.people} 位居民，住房名额 ${load.beds} 个。`],
         school: [Math.min(56, load.pupils * 1.8 - load.school), `服务本区 ${load.pupils} 位学龄居民，缩短跨区通学距离。`],
@@ -531,10 +621,10 @@ export function planningDuty(person, state) {
 
 export function planningBlock(state, plan, at = state.time) {
   const { urban } = state
-  const connection = constructionConnection(plan.place, plan.kind)
+  const connection = constructionConnection(plan.place, plan.kind, state)
   if (connection) return connection
   if (urban.budget < plan.funds + constructionReserve) return '待预算'
-  if (constructionSlotsFull(urban, plan.kind)) return '待施工名额'
+  if (constructionSlotsFull(state, plan.kind)) return '待施工名额'
   if (dayOf(at) - urban.lastFundingDay < 9) return '待下一轮审议'
   return ''
 }
@@ -545,8 +635,8 @@ export function planningOffers(state, person, reachable = () => true) {
   const review = duty === 'review'
   return state.urban.planning.proposals
     .filter(plan => review ? plan.survey && plan.survey.residentId !== person.id && !planningBlock(state, plan)
-      : !plan.survey && !constructionConnection(plan.place, plan.kind)
-        && (plan.kind !== 'home-repair' || !constructionSlotsFull(state.urban, plan.kind)))
+      : !plan.survey && !constructionConnection(plan.place, plan.kind, state)
+        && (plan.kind !== 'home-repair' || !constructionSlotsFull(state, plan.kind)))
     .filter(plan => reachable(review ? 'townhall' : plan.place, planningMinutes[duty] + 9))
     .slice(0, 3)
     .map(plan => ({
@@ -612,6 +702,11 @@ export function civicTick(context, summarized = false) {
     if (random() < (100 - weakest) / 185 + urban.weather.severity * 0.24) announceIncident(context, 'power', { summarized })
     urban.nextPowerAt = state.time + interval(random, 5400 / (1 + urban.weather.severity))
   }
+  urban.nextFireAt ??= state.time + 170 * DAY_MINUTES
+  if (state.time >= urban.nextFireAt) {
+    if (urban.weather.kind !== 'storm') announceIncident(context, 'fire', { summarized, natural: true })
+    urban.nextFireAt = state.time + interval(random, 146 * DAY_MINUTES, 83 * DAY_MINUTES)
+  }
   for (const event of urban.incidents) if (state.time >= event.until && event.labor < event.goal) {
     event.until = state.time + (summarized ? DAY_MINUTES : 95)
     if (!summarized) context.reassignIncident?.(event)
@@ -619,11 +714,11 @@ export function civicTick(context, summarized = false) {
   resolveCompletedIncidents(context)
 }
 
-export function resolveCompletedIncidents(context) {
+export function resolveCompletedIncidents(context, remainingService) {
   if (!context.state.urban.incidents.some(event => event.labor >= event.goal)) return
   context.state.urban.incidents = context.state.urban.incidents.filter(event => {
     if (event.labor < event.goal) return true
-    resolveIncident(context, event)
+    resolveIncident(context, event, remainingService?.get(event.id))
     return false
   })
 }

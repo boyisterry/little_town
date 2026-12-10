@@ -153,6 +153,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .map-population:hover { background: #eaf5ed; color: var(--green-deep); }
 .map-heading i { width: 5px; height: 5px; margin-right: 1px; }
 .map-heading b { font-weight: 670; }
+.map-extent { display: block; padding-top: 2px; color: #617a6b; font-size: 10px; font-variant-numeric: tabular-nums; }
 .map-tools { position: absolute; z-index: 5; top: 17px; right: 17px; display: grid; gap: 7px; }
 .icon-button {
   display: inline-grid;
@@ -687,7 +688,7 @@ h1, h2, h3, h4, p { margin: 0; }
   position: absolute;
   z-index: 4;
   left: 17px;
-  top: 83px;
+  top: 106px;
   display: flex;
   gap: 6px;
   align-items: center;
@@ -987,7 +988,7 @@ h1, h2, h3, h4, p { margin: 0; }
   .town-layout { grid-template-columns: minmax(0, 1fr); }
   .main-nav { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .nav-button { padding: 4px 2px; }
-  .map-weather { left: 8px; top: 65px; }
+  .map-weather { left: 8px; top: 83px; }
   .map-weather > span { width: 20px; height: 20px; }
   .district-label { font-size: 10px; padding: 3px 5px; }
 }
@@ -998,3 +999,19 @@ h1, h2, h3, h4, p { margin: 0; }
   .day-count svg { width: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { .weather-overlay { animation: none !important; } }
+
+.land-switch { pointer-events: auto; display: inline-flex; align-items: center; gap: 4px; margin-left: 2px; padding: 5px 7px; border: 1px solid #d8e5d7; border-radius: 7px; background: #fff; color: #536a5a; font-size: 10px; font-weight: 650; }
+.land-switch[aria-pressed="true"] { background: #e3f1e5; color: #205c42; }
+.district-label { border-color: #f6f9e9; box-shadow: 0 2px 6px #29462b24; }
+.district-label.is-district-selected { border-color: var(--district); box-shadow: 0 0 0 2px #eff9eb; }
+.landmark-label { position: absolute; pointer-events: auto; top: 0; left: 0; padding: 4px 7px; border: 1px solid #eef2dd; border-radius: 6px; background: #fcf8e6ec; color: #3d674f; white-space: nowrap; font-size: 11px; font-weight: 680; box-shadow: 0 2px 7px #2b482a25; }
+.district-plan-detail { margin: 0 0 14px; padding: 10px; border-radius: 9px; border: 1px solid var(--line); border-left: 3px solid var(--zone); }
+.district-plan-detail > .section-heading:first-child { margin-top: 0; }
+.district-plan-detail .civic-stats { margin-bottom: 5px; }
+.district-flow { color: var(--muted); font-size: 11px; line-height: 1.6; margin-bottom: 6px; }
+.district-facilities { display: flex; flex-wrap: wrap; gap: 5px 10px; padding-bottom: 4px; }
+.city-zones button[aria-pressed="true"] { border-color: #86ad8e; background: #ecf5eb; }
+@media (max-width: 710px) {
+  .land-switch { padding: 4px; }
+  .land-switch svg { width: 12px; }
+}

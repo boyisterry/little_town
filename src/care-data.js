@@ -1,3 +1,5 @@
+import { places } from './world-data.js'
+
 export const medicalWarehouse = 'medical_store'
 
 const clinicRoles = ['全科医生', '护士', '社区公卫医师']
@@ -16,6 +18,8 @@ export const healthSites = {
   pharmacy_west: { name: '社区药房', programs: ['pharmacy'], roles: pharmacyRoles },
   pharmacy_east: { name: '社区药房', programs: ['pharmacy'], roles: pharmacyRoles },
   pharmacy_south: { name: '社区药房', programs: ['pharmacy'], roles: pharmacyRoles },
+  ...Object.fromEntries(Object.values(places).filter(place => place.communityClinic)
+    .map(place => [place.id, { name: '社区门诊', programs: primaryPrograms, roles: clinicRoles }])),
 }
 
 export const medicalPrograms = {
@@ -31,6 +35,8 @@ export const medicalPrograms = {
   testing: { name: '检验与出报告', duration: 26, health: 2, kit: 0.010, power: 0.026, water: 0.025, equipment: true, roles: /检验技师/ },
   pharmacy: { name: '按处方取药', duration: 14, health: 18, dose: 0.28, power: 0.008, roles: /药师/ },
 }
+
+export const healthIntentPrograms = { exam: 'primary', 'follow-up': 'specialist', recover: 'rehab', maternal: 'prenatal', prevention: 'prevention' }
 
 export function medicalStaffCan(person, id, program) {
   return person.work === id && ['worker', 'owner'].includes(person.kind)

@@ -3,9 +3,12 @@ import test from 'node:test'
 import { DAY_MINUTES as DAY } from '../src/demographic-rates.js'
 import { canTeach } from '../src/family-care.js'
 import { seededUnit } from '../src/resident-development.js'
-import { advanceLabor, createCareerPlanner, executeCareerAction, laborRules, marketPostings, recognizeWork } from '../src/career-market.js'
+import { advanceLabor, createCareerPlanner, executeCareerAction, laborRules, marketPostings, recognizeWork,
+  trainingAvailable, vocationalAvailable } from '../src/career-market.js'
 import { circulationTotal, payTaxedIncome, settleFormerWages } from '../src/town-finance.js'
 import { createSimulation } from '../src/simulation.js'
+import { operational } from '../src/town-systems.js'
+import { roadworthyCar } from '../src/urban-industry.js'
 
 function fixture() {
   const town = createSimulation()
@@ -125,6 +128,70 @@ test('a vacancy can reject an unqualified resident and recognized skills require
   assert(perform({ type: 'train', field: 'clinical', targetHours: vacancy.hours }, new Map([['south_school', [mentor]]]), 60).ok)
   assert.equal(applicant.career.skills.clinical, 1)
   assert(applicant.career.skills.clinical < vacancy.hours)
+})
+
+test('short training needs a funded skill gap and instructor, not a vacant vocational seat', () => {
+  const { state, context, applicant } = fixture()
+  const campus = 'south_school'
+  Object.assign(applicant, { age: 18, kind: 'student', work: 'north_school', role: '中学生', car: true })
+  delete applicant.electricCar
+  const enrolled = state.residents.find(person => person.kind === 'student' && person !== applicant)
+  Object.assign(enrolled, { age: 20, work: campus, role: '高等职业学员' })
+  state.urban.assets[campus].capacity = 1
+  state.time = 40 * DAY
+  context.routeDistance = (_home, place) => place === campus || place === applicant.home ? 20 : Infinity
+  context.careerSiteOpen = (place, time) => operational(state, place, time)
+  context.employmentCommute = (learner, place) => {
+    roadworthyCar(state, learner)
+    return context.routeDistance(learner.home, place)
+  }
+  const career = structuredClone(applicant.career)
+  assert.equal(vocationalAvailable(context, applicant), false)
+  assert.equal(trainingAvailable(context, applicant), true)
+  assert.equal(applicant.electricCar, undefined)
+  assert.equal(applicant.work, 'north_school')
+  assert.deepEqual(applicant.career, career)
+  const instructors = state.residents.filter(person => person.work === campus && canTeach(person))
+  for (const person of instructors) person.medicalLeaveDay = 42
+  assert.equal(trainingAvailable(context, applicant), false)
+  for (const person of instructors) person.medicalLeaveDay = 0
+  const budget = state.urban.budget
+  state.urban.budget = 0
+  assert.equal(trainingAvailable(context, applicant), false)
+  state.urban.budget = budget
+  applicant.career.skills.teaching = 28
+  assert.equal(trainingAvailable(context, applicant), false)
+})
+
+test('a recent adult plan only favors its matching live career action when already offered', () => {
+  const { state, context, town } = fixture()
+  const adult = town.resident('he')
+  Object.assign(adult, { age: 18, kind: 'adult', work: null })
+  Object.assign(adult.career, { focus: null, savings: 161, contract: null })
+  state.time = 40 * DAY + 780
+  const plan = createCareerPlanner(context)
+  const baseline = plan(adult)
+  for (const [chosen, type] of Object.entries({ pause: 'pause', caregiver: 'assist', volunteer: 'volunteer', business: 'startBusiness' })) {
+    const base = baseline.find(item => item.type === type)
+    assert(base, `expected normal ${type} offer`)
+    adult.development.path = { time: state.time - DAY, chosen }
+    adult.career.focus = chosen
+    const offers = plan(adult)
+    const match = offers.find(item => item.id === base.id)
+    assert(match.score > base.score && match.score <= base.score + 8)
+    assert.deepEqual({ ...match, score: base.score, source: base.source }, { ...base, source: base.source })
+    assert.deepEqual(offers.filter(item => item.id !== base.id), baseline.filter(item => item.id !== base.id))
+  }
+  adult.development.path.time = state.time - 14 * DAY
+  assert.deepEqual(plan(adult), baseline)
+  adult.development.path.time = state.time - DAY
+  adult.career.focus = 'pause'
+  assert.deepEqual(plan(adult), baseline)
+  adult.career.focus = 'business'
+  adult.career.savings = 0
+  assert(!plan(adult).some(item => item.type === 'startBusiness'))
+  adult.career.eligibleAt = state.time + DAY
+  assert.deepEqual(plan(adult), [])
 })
 
 test('a retiring freight crew opens supervised succession training without appointing the learner', () => {

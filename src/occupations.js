@@ -51,6 +51,19 @@ export const continuityStaff = { construction: 9, townhall: 6, solar_west: 5, wi
   farm_north: 5, food_processor: 3, processing_south: 3, workshop_east: 5, daily_factory: 4,
   songxi_port: 4, server_room: 2, tech_company: 2, precision_works: 2, polymer_works: 2, metal_refinery: 2,
   school: 4, north_school: 3, south_school: 2, nursery_north: 3, west_school: 3 }
+
+export const continuityRoles = {
+  construction: { 修缮工: 3, 工程师: 2, 机械技师: 1, 管网技工: 1 },
+  workshop_east: { 修缮工: 1 }, townhall: { 规划员: 1, 镇务助理: 1 },
+  hospital: { 急诊医生: 1, 住院医师: 1, 护士: 1, 全科医生: 1, 妇幼医师: 1, 医学工程师: 1, 药师: 1 },
+  clinic_west: { 全科医生: 1 }, clinic_north: { 全科医生: 1 }, clinic_south: { 全科医生: 1 }, east_clinic: { 全科医生: 1 },
+  clinic_east: { 康复治疗师: 1 }, care_east: { 社区护士: 1 }, lab_central: { 检验技师: 1 },
+  pharmacy_west: { 药师: 1 }, pharmacy_east: { 药师: 1 }, pharmacy_south: { 药师: 1 },
+  school: { 教师: 1 }, north_school: { 教师: 1 }, west_school: { 教师: 1 }, south_school: { 教师: 1 },
+  nursery_north: { 照护师: 1, 托育助理: 1 }, nursery_west: { 照护师: 1, 托育助理: 1 },
+  nursery_east: { 照护师: 1, 托育助理: 1 }, nursery_south: { 照护师: 1, 托育助理: 1 },
+  fire_station: { 消防救援员: 1 },
+}
 export function rolesAt(place) {
   if (place.id === harborId) return [...harborRoles, ...harborRoles, '港口机械设备员']
   if (place.type === 'substation') return ['变电值班员', '电气技工']
@@ -67,5 +80,7 @@ export function rolesAt(place) {
   if (place.id === 'spinning_mill') return ['纺纱设备员', '纤维配料员']
   if (place.id === 'weaving_mill') return ['织造设备员', '布料整理员']
   if (place.id === 'garment_factory') return ['裁缝', '成衣质检员']
+  if (place.agriculture) return foodRoles[({ vegetable: 'greenhouse', fruit: 'orchard', dairy: 'livestock', pork: 'livestock', poultry: 'poultry' })[place.agriculture]]
+    ?? employment.food
   return healthSites[place.id]?.roles ?? foodRoles[place.features] ?? employment[place.service]
 }

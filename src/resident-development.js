@@ -37,7 +37,7 @@ export function initDevelopment(person, time, seed, birthObserved = false) {
   person.development = {
     origin: birthObserved ? 'birth' : 'observed',
     seed: Math.floor(seededUnit(seed, `${person.id}:${person.birthDay}`) * 4294967296),
-    stage: stage.id, startedAt: time, observedAt: time, lastDay: Math.floor(time / DAY),
+    stage: stage.id, startedAt: time, observedAt: time, lastDay: Math.floor(time / DAY), settledAt: time,
     anchor: vector(() => 0), learned: vector(() => 0), exposure: vector(() => 0), days: 0,
     daily: emptyDay(), observations: {}, transitions: [], events: [], outcome: null, loss: null,
   }
@@ -72,17 +72,21 @@ export function developmentProfile(person) {
   return vector(key => 0.56 * growth.anchor[key] + 0.44 * growth.learned[key])
 }
 
+export const growthSince = growth => growth.settledAt ?? Math.max(growth.observedAt, growth.lastDay * DAY)
+
+// A live segment and a summarized day may close on different parts of a calendar day.
+// Learn for the elapsed observation time, but sum delivered contact and lesson minutes as-is.
 export function settleGrowthDay(person, time, evidence) {
   const growth = person.development
-  const day = Math.floor(time / DAY)
-  if (!growth || day <= growth.lastDay) return
-  const elapsed = day - growth.lastDay
+  if (!growth || time <= growthSince(growth)) return
+  const elapsed = (time - growthSince(growth)) / DAY
   const stage = stageById[growth.stage] ?? developmentStage(person.age)
   const daily = growth.daily
   const needsCare = stage.care > 0
-  const attended = Math.min(1, evidence.attendance / 180)
-  const formal = evidence.schoolExpected ? (attended - 0.58) * 0.43 : 0
-  const care = needsCare ? Math.min(1, daily.care / (stage.care * elapsed)) : mildShare(daily.care, 45)
+  const schoolShare = evidence.schoolShare ?? Number(evidence.schoolExpected)
+  const attended = Math.min(1, evidence.attendance / Math.max(1, 180 * schoolShare))
+  const formal = schoolShare > 0 ? (attended - 0.58) * 0.43 : 0
+  const care = needsCare ? Math.min(1, daily.care / (stage.care * elapsed)) : mildShare(daily.care / elapsed, 45)
   const support = needsCare ? Math.min(1, (daily.care + daily.supervised * 0.065) / (stage.care * 1.5 * elapsed)) : 0
   const meals = limit(evidence.foodShare, 0, 1)
   const secureHome = limit((meals - 0.76) * 1.7 - evidence.disruption * 0.44)
@@ -112,10 +116,11 @@ export function settleGrowthDay(person, time, evidence) {
   growth.days += elapsed
   const observations = growth.observations ??= {}
   for (const [key, amount] of Object.entries({
-    care: daily.care, school: evidence.attendance * elapsed, practice: daily.practice, play: daily.play,
+    care: daily.care, school: evidence.attendance, practice: daily.practice, play: daily.play,
     food: meals * elapsed, disruption: evidence.disruption * elapsed, feedback: daily.feedback, boundaries: daily.boundaries,
   })) observations[key] = (observations[key] ?? 0) + amount
-  growth.lastDay = day
+  growth.settledAt = time
+  growth.lastDay = Math.floor(time / DAY)
   growth.daily = emptyDay()
 }
 
@@ -210,8 +215,8 @@ const adultFollowups = {
   offense: [{ id: 'face-case', axis: 'security', label: '面对治安处理与返还' }, { id: 'go-ordinary', axis: 'trust', label: '重新寻找合法收入' }],
 }
 
-export function adultPathDecision(person, { studyAvailable, jobs = 1, campusAccess = 1, supportAvailable = false,
-  careAvailable = false, libraryAvailable = true, businessAvailable = false }, tuning = developmentTuning) {
+export function adultPathDecision(person, { studyAvailable, trainingAvailable = true, jobs = 1, campusAccess = 1,
+  supportAvailable = false, careAvailable = false, libraryAvailable = true, businessAvailable = false }, tuning = developmentTuning) {
   const p = developmentProfile(person)
   const education = limit((person.education - 50) / 37)
   const plans = person.development.intent
@@ -219,7 +224,7 @@ export function adultPathDecision(person, { studyAvailable, jobs = 1, campusAcce
   const cash = limit((person.career?.savings ?? 8) / 22, 0, 1)
   const ambition = person.traits?.ambition ?? 0.5
   const caution = person.traits?.caution ?? 0.5
-  const available = { furtherStudy: studyAvailable, training: studyAvailable, homeSupport: supportAvailable,
+  const available = { furtherStudy: studyAvailable, training: trainingAvailable, homeSupport: supportAvailable,
     caregiver: careAvailable, selfStudy: libraryAvailable, volunteer: libraryAvailable, business: businessAvailable }
   const scores = {
     furtherStudy: -0.25 + education * 0.61 + p.curiosity * 1.14 + p.agency * 0.36 + (plans === 'furtherStudy' ? 0.72 : 0) - (1 - campusAccess) * 0.34,
@@ -241,8 +246,8 @@ export function adultPathDecision(person, { studyAvailable, jobs = 1, campusAcce
     actionsFor: projected => projected.step === 0 ? adultPaths : projected.step === 1 ? adultFollowups[projected.path] : [],
     assess: (projected, option) => {
       if (projected.step > 0) {
-        const available = option.id === 'learn-job' ? jobs : projected.path === 'furtherStudy' ? campusAccess : 1
-        return { chance: 1, success: { reward: 1.5 + p[option.axis] * 1.7 + (available - 0.7) * 1.1,
+        const access = option.id === 'seek-job' ? jobs : projected.path === 'furtherStudy' ? campusAccess : 1
+        return { chance: 1, success: { reward: 1.5 + p[option.axis] * 1.7 + (access - 0.7) * 1.1,
           projected: { ...projected, step: 2 } } }
       }
       return { chance: available[option.id] === false ? 0 : 1,

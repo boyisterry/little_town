@@ -86,10 +86,25 @@ test('small noise preserves hard constraints and age-18 options use the same sea
   assert.equal(Object.keys(available.probabilities).length, 11)
   assert(Object.values(available.probabilities).every(chance => chance > 0 && chance < 1))
   assert(available.options.every(option => option.visits > 0))
-  const closed = adultPathDecision(youth, { studyAvailable: false })
+  const closed = adultPathDecision(youth, { studyAvailable: false, trainingAvailable: true })
   assert.equal(closed.probabilities.furtherStudy, 0)
   assert.equal(closed.probabilities.homeSupport, 0)
+  assert(closed.probabilities.training > 0)
   assert.notEqual(closed.chosen, 'furtherStudy')
+  const noLesson = adultPathDecision(youth, { studyAvailable: true, trainingAvailable: false })
+  assert.equal(noLesson.probabilities.training, 0)
+  assert(noLesson.probabilities.furtherStudy > 0)
+})
+
+test('nearby vacancies improve the job-seeking continuation as well as the first employment choice', () => {
+  const youth = { ...child, age: 18, education: 52 }
+  initDevelopment(youth, 18 * YEAR * DAY, 879)
+  youth.development.anchor.agency = youth.development.learned.agency = 0.8
+  youth.development.anchor.trust = youth.development.learned.trust = -0.8
+  const employmentScore = jobs => adultPathDecision(youth, { studyAvailable: false, trainingAvailable: true, jobs })
+    .options.find(row => row.id === 'employment').score
+  // This resident favors the seek-job follow-up; access adds more than the rounded root-score change alone.
+  assert(employmentScore(1) - employmentScore(0) > 0.47 * 7 + 0.2)
 })
 
 test('a purchased toy becomes a growth resource only after the caregiver brings it home and the save restores it', () => {

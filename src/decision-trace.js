@@ -137,7 +137,7 @@ function sourceFor(state, resident, option, review, situation) {
     const home = option.destination === resident.home
     add(home ? '家庭食材' : '门店现货', `${quant(home ? review?.pantry ?? 0 : foodAmount(state, target.id))} 份`)
     add('饥饿度', `${integer(resident.needs.hunger)}%`)
-    if (option.freshOnly) add('采购范围', '家中当前不能开火，只考虑可即食的食物')
+    if (option.freshOnly) add('食材处理', '使用可直接食用的批次')
     if (review?.bought > 0) add('预计买到', `${quant(review.bought)} 份，仍需送回家`)
     if (review?.meal > 0) add('预计吃到', `${quant(review.meal)} 份`)
     if (!home) {
@@ -147,6 +147,10 @@ function sourceFor(state, resident, option, review, situation) {
     }
   }
   if (option.cookHelper) add('用餐协助', '同住的成年家人当前在家，可以帮孩子准备这一餐')
+  if (option.careChild) {
+    add('陪诊交接', `在${places[option.carePickup].name}接孩子，完成接诊后陪同返家`)
+    add('服务类型', medicalPrograms[option.visit.medicalProgram].name)
+  }
   if (option.kind === 'packed-meal' && review?.meal > 0) add('便当可用份量', `这次预计吃到 ${quant(review.meal)} 份`)
   if (option.kind === 'draw-water') {
     add('供水与口渴', `取水点${utilityStateLabel[utilityStatus(state, 'water', target.id)]} · 口渴 ${integer(resident.provisions.thirst)}%`)
@@ -233,7 +237,7 @@ export function attachDecisionTrace(state, resident, projected, situation, searc
   const ids = new Set(notable.map(option => option.id))
   for (const row of search.summary.options) {
     const offer = sourceOptions.get(row.id)
-    if (row.selected || offer.trigger || offer.escortChild || offer.effect || ['shop', 'draw-water', 'charge', 'store-food'].includes(offer.kind)
+    if (row.selected || offer.trigger || offer.escortChild || offer.careChild || offer.effect || ['shop', 'draw-water', 'charge', 'store-food'].includes(offer.kind)
       || offer.id === 'home-meal' || offer.nodeId?.startsWith('school-') || offer.kind === 'study') ids.add(row.id)
   }
   return {

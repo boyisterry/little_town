@@ -35,8 +35,9 @@ const stagesByKind = { park: greenSpace, renovation: retrofit, 'home-repair': ho
 export const tradeNames = { engineer: '工程师', builder: '结构工', installer: '安装技工', buyer: '采购员', driver: '货运司机' }
 const fleet = ['materials-1', 'materials-2', 'materials-3']
 const threshold = 0.000001
-const projectActive = project => project.status === 'building'
-const connectedProject = project => projectActive(project) && utilityConnection('power', project.place)
+const projectActive = (state, project) => project.status === 'building' && !state.urban.assets[project.place].fireDamage?.active
+const powerAt = project => project.extension?.staging ?? project.place
+const connectedProject = (state, project) => projectActive(state, project) && utilityConnection('power', powerAt(project), state)
 const electricLoad = phase => phase.trade === 'engineer' ? 0 : phase.trade === 'installer' ? 0.019 : 0.027
 
 function atSite(person, id) {
@@ -65,7 +66,14 @@ export function initProjectWork(project) {
   if (project.work) return
   const oldEffort = Math.min(project.goal, project.labor ?? 0)
   let left = oldEffort
-  const stages = (stagesByKind[project.kind] ?? standard)
+  const specifications = project.extension ? [
+    ['核定接入线路', 'engineer', 0.16, 1],
+    ['铺设入户侧管沟和接入口', 'builder', 0.34, 2, { stone: 2, concrete: 2 }],
+    ['安装与试通入户线路', 'installer', 0.40, 2,
+      Object.fromEntries(project.extension.lines.map(id => [id.startsWith('water-') ? 'pipes' : 'fixtures', 2]))],
+    ['接入验收', 'engineer', 0.10, 1],
+  ] : stagesByKind[project.kind] ?? standard
+  const stages = specifications
     .map(([name, trade, share, slots, materials = {}], index, list) => {
       const goal = index === list.length - 1 ? project.goal - list.slice(0, index).reduce((sum, stage) => sum + Math.round(project.goal * stage[2]), 0)
         : Math.round(project.goal * share)
@@ -84,7 +92,7 @@ export function projectPhase(project) {
 export function projectSupplyDemand(state) {
   const demand = {}
   for (const project of state.urban.projects) {
-    if (!connectedProject(project)) continue
+    if (!connectedProject(state, project)) continue
     for (const phase of project.work.stages) {
       if (phase.consumed) continue
       for (const [id, units] of Object.entries(phase.materials)) {
@@ -104,7 +112,7 @@ export function projectOffers(state, resident, time = state.time) {
   const trades = projectTrades(resident)
   if (!trades.length || resident.siteTask || state.urban.food.claims[resident.id] || resident.medicalLeaveDay > Math.floor(time / DAY_MINUTES)
     || resident.needs.energy < 20 || resident.needs.health < 32 || !allowedSiteTime(state, time, false)) return []
-  const projects = state.urban.projects.filter(connectedProject)
+  const projects = state.urban.projects.filter(project => connectedProject(state, project))
   const trucksUsed = new Set(projects.flatMap(p => Object.values(p.work.claims).map(claim => claim.truck)).filter(Boolean))
   const offers = []
   for (const project of projects) {
@@ -122,7 +130,7 @@ export function projectOffers(state, resident, time = state.time) {
     const crew = claims.filter(claim => claim.projectType === 'build').length
     const rotation = phase.trade === 'builder' && !trades.includes('builder') && canCoverStructuralRepair(state, resident, project, trades)
     if (!shortages.length && (trades.includes(phase.trade) || rotation) && allowedSiteTime(state, time, true)
-      && availableUtility(state, 'power', project.place) >= electricLoad(phase)
+      && availableUtility(state, 'power', powerAt(project)) >= electricLoad(phase)
       && crew < phase.slots) {
       const priority = project.kind === 'school' ? 19 : 0
       const crewPriority = ((phase.slots - crew) / phase.slots) * (project.kind === 'school' ? 47 : 11)
@@ -184,7 +192,7 @@ export function releaseProjectTask(context, resident, lost = false) {
 
 export function validProjectTask(state, resident, task, time = state.time) {
   const current = activeProjectTask(state, resident)
-  if (!current || current.task.id !== task.id || !projectActive(current.project)) return false
+  if (!current || current.task.id !== task.id || !projectActive(state, current.project)) return false
   if (projectPhase(current.project)?.stage !== task.stage || resident.medicalLeaveDay > Math.floor(time / DAY_MINUTES)) return false
   const trade = { build: current.project.work.stages[task.stage].trade, order: 'buyer', haul: 'driver' }[task.projectType]
   const trades = projectTrades(resident)
@@ -240,7 +248,8 @@ export function loadMaterial(state, person, task, summarized = false, time = sta
 export function deliverMaterial(context, person, task, summarized = false) {
   const { state } = context
   const current = activeProjectTask(state, person)
-  if (!current || current.task.id !== task.id || !current.task.cargo || projectPhase(current.project)?.stage !== task.stage) return false
+  if (!current || current.task.id !== task.id || !current.task.cargo || !projectActive(state, current.project)
+    || projectPhase(current.project)?.stage !== task.stage) return false
   const { project } = current
   if (!summarized && (!atSite(person, project.place) || person.mode !== 'idle')) return false
   const phase = project.work.stages[task.stage]
@@ -266,10 +275,10 @@ export function creditProjectWork(context, person, task, minutes, summarized = f
   const rotation = project.work.claims[person.id].rotation
   const factor = (1 - state.urban.weather.severity * 0.56) * (rotation ? 0.72 : 1)
   const draw = electricLoad(phase)
-  const poweredMinutes = draw ? availableUtility(state, 'power', project.place) / draw : Infinity
+  const poweredMinutes = draw ? availableUtility(state, 'power', powerAt(project)) / draw : Infinity
   const worked = Math.min(minutes, (phase.goal - phase.labor) / factor, poweredMinutes, (project.escrow ?? 0) / 0.0024)
   if (worked <= 0) return 0
-  if (draw) drawUtility(state, 'power', project.place, worked * draw)
+  if (draw) drawUtility(state, 'power', powerAt(project), worked * draw)
   phase.consumed = true
   const proof = project.work.contributors[person.id] ??= { name: person.name, role: person.role, minutes: 0, summarized: 0 }
   proof[summarized ? 'summarized' : 'minutes'] += worked
@@ -294,7 +303,7 @@ export function projectStatus(state, project) {
   if (project.status === 'complete') return { phase: null, working: [], incoming: [], label: '已验收' }
   const current = projectPhase(project)
   const phase = current?.phase
-  const powered = !phase || availableUtility(state, 'power', project.place) > electricLoad(phase) - threshold
+  const powered = !phase || availableUtility(state, 'power', powerAt(project)) > electricLoad(phase) - threshold
   const claims = Object.entries(project.work.claims).filter(([, task]) => task.stage === current?.stage)
   const people = new Map(state.residents.filter(person => person.siteTask === project.id).map(person => [person.id, person]))
   const working = claims.map(([id, task]) => ({ person: people.get(id), task }))
@@ -306,7 +315,8 @@ export function projectStatus(state, project) {
   const missing = phase && !phase.consumed
     ? Object.entries(phase.materials).filter(([id, quantity]) => (phase.received[id] ?? 0) < quantity) : []
   let label = '等待工程队'
-  if (!utilityConnection('power', project.place)) label = '场地待接电'
+  if (state.urban.assets[project.place].fireDamage?.active) return { phase, working: [], incoming: [], missing, label: '消防处置中' }
+  if (!utilityConnection('power', powerAt(project), state)) label = '场地待接电'
   else if (state.era) label = '按日结算'
   else if (state.urban.weather.kind === 'storm') label = '暴雨停工'
   else if (!allowedSiteTime(state, state.time, true)) label = '休工'
@@ -319,7 +329,7 @@ export function projectStatus(state, project) {
 
 export function summarizeProjectDay(context, workers, budgets, distance, time) {
   const { state } = context
-  const active = state.urban.projects.filter(connectedProject)
+  const active = state.urban.projects.filter(project => connectedProject(state, project))
   if (!active.length) return
   const offers = workers.filter(person => projectTrades(person).length && (budgets.get(person.id) ?? 0) > 40)
   const crews = new Map()
@@ -333,7 +343,7 @@ export function summarizeProjectDay(context, workers, budgets, distance, time) {
       const key = project.id + ':' + option.stage
       if (option.projectType === 'build' && (crews.get(key) ?? 0) >= project.work.stages[option.stage].slots) continue
       const commute = distance(resident.home, option.destination) / 2.15
-      const freight = option.projectType === 'haul' ? 24 + distance(option.destination, project.place) / 4.2 : option.duration
+      const freight = option.projectType === 'haul' ? 24 + distance(option.destination, project.place, 'car') / 4.2 : option.duration
       const timeLeft = budgets.get(resident.id) - commute
       if (timeLeft < (option.projectType === 'build' ? 42 : freight)) continue
       const task = claimProjectTask(state, resident, option, time)

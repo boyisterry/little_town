@@ -1,12 +1,13 @@
 import { DAY_MINUTES as DAY, RETIREMENT_AGE } from './demographic-rates.js'
-import { canTeach, guardiansOf } from './family-care.js'
-import { rolesAt, staffingFloor, continuityStaff } from './occupations.js'
+import { canTeach, guardiansOf, schoolTeacherAvailable } from './family-care.js'
+import { rolesAt, staffingFloor, continuityRoles, continuityStaff } from './occupations.js'
 import { householdAllowance, hiringFunds, preserveWageClaims, settleFormerWages } from './town-finance.js'
 import { executeOffense, offenseOptions, reviewOffenses } from './civic-offenses.js'
 import { developmentTuning, seededUnit } from './resident-development.js'
 import { searchResident } from './resident-search.js'
 import { places } from './world-data.js'
 import { harborId } from './port-data.js'
+import { foodRecoveryStaff } from './food-chain.js'
 
 const hiringDesk = 'townhall'
 const campus = 'south_school'
@@ -14,13 +15,10 @@ const facilities = Object.values(places).filter(place => place.jobs && rolesAt(p
 const supplyStaff = { ...continuityStaff, feed_mill: 2, greenhouse_north: 2, orchard_west: 2,
   poultry_south: 2, pig_farm: 2, dairy_south: 2, fishery_river: 2, forestry_west: 2, quarry_west: 2, machine_works: 3,
   materials_plant: 2, pharma_plant: 2, medical_factory: 2, hospital: 5, market: 2, market_west: 2, market_north: 2, market_south: 2,
-  nursery_west: 2, nursery_east: 2, nursery_south: 2 }
+  nursery_west: 2, nursery_east: 2, nursery_south: 2, fire_station: 2,
+  flax_farm: 1, wool_ranch: 1, spinning_mill: 2, weaving_mill: 2, garment_factory: 2,
+  tech_factory: 2, device_plant: 1, vehicle_factory: 1, transit_depot: 2, waste_sort: 2, landfill_east: 1 }
 const driverStaff = { freight_hub: 4, medical_store: 2, food_depot: 3, coldstore_south: 2 }
-const roleCoverage = {
-  construction: { 修缮工: 3, 工程师: 2, 机械技师: 1, 管网技工: 1 },
-  workshop_east: { 修缮工: 1 },
-  townhall: { 规划员: 1, 镇务助理: 1 },
-}
 const dayOf = time => Math.floor(time / DAY)
 const clamp = (n, low = 0, high = 1) => Math.min(high, Math.max(low, n))
 const openApplication = row => row.status === 'submitted' || row.status === 'offered' || row.status === 'accepted'
@@ -49,10 +47,12 @@ export const qualificationNames = {
 
 export function qualificationFor(place, role) {
   const p = places[place]
-  if (['health', 'pharmacy', 'diagnostics', 'rescue', 'care'].includes(p.service) && /医[师生]|护士|药师|急救|治疗师|检验师/.test(role)) {
+  if (['health', 'pharmacy', 'diagnostics', 'rescue', 'care'].includes(p.service) && /医[师生]|护士|药师|急救|治疗师|检验技师/.test(role)) {
     return { field: 'clinical', hours: /医[师生]/.test(role) ? 80 : 32, trial: false }
   }
-  if (['school', 'nursery'].includes(p.service) && /教师|教学助理|照护师|托育助理/.test(role)) return { field: 'teaching', hours: 28, trial: false }
+  if (['school', 'nursery'].includes(p.service) && /教师|教学助理|照护师|托育助理/.test(role)) {
+    return { field: 'teaching', hours: role === '托育助理' ? 16 : 28, trial: false }
+  }
   if (/货运司机|木材采运工/.test(role)) return { field: 'driving', hours: 18, trial: false }
   if (p.service === 'repair' && /修缮工|木工/.test(role)) return { field: 'utility', hours: 18, trial: false }
   if (/变电值班员|电气技工|管网技工|水务值班员/.test(role)) return { field: 'utility', hours: 32, trial: false }
@@ -82,7 +82,7 @@ export function initCareer(person) {
   career.tenureDays ??= career.days
 }
 
-export function recognizeWork(person, time) {
+export function recognizeWork(person, time, newDay = true) {
   initCareer(person)
   if (!hasJob(person)) return
   const { career } = person
@@ -91,7 +91,7 @@ export function recognizeWork(person, time) {
   const contract = career.contract
   if (!contract) return
   contract.firstWorkedAt ??= time
-  if (contract.mode === 'trial') {
+  if (contract.mode === 'trial' && newDay) {
     contract.worked++
     const actualShift = clamp(person.workAttendance / 220)
     const fit = profileFit(person, qualificationFor(person.work, person.role)).fit
@@ -115,6 +115,7 @@ function entry(context, person, type, detail, attributes = {}) {
 
 function staffIndex(state) {
   const index = new Map(facilities.map(place => [place.id, { count: 0, held: 0, retiring: 0, roles: {}, retiringRoles: {} }]))
+  const trainingSites = { clinical: new Set(), teaching: new Set() }
   for (const person of state.residents) {
     if (!hasJob(person) || person.age >= RETIREMENT_AGE) continue
     const row = index.get(person.work)
@@ -125,6 +126,8 @@ function staffIndex(state) {
       row.retiringRoles[person.role] = (row.retiringRoles[person.role] ?? 0) + 1
     }
     row.roles[person.role] = (row.roles[person.role] ?? 0) + 1
+    const field = qualificationFor(person.work, person.role).field
+    if (trainingSites[field] && canLeadCareerTraining(person, { destination: person.work, supervisedField: field })) trainingSites[field].add(person.work)
   }
   for (const item of Object.values(state.urban.labor.applications)) {
     if (!holdsSeat(item) || item.incumbent || item.status === 'offered' && item.expires <= state.time) continue
@@ -133,6 +136,7 @@ function staffIndex(state) {
     row.held++
     row.roles[item.role] = (row.roles[item.role] ?? 0) + 1
   }
+  index.trainingSites = trainingSites
   return index
 }
 
@@ -141,19 +145,22 @@ function roleLimit(place, role) {
   return Math.max(1, Math.ceil(place.jobs * roles.filter(name => name === role).length / roles.length))
 }
 
-function priorityOf(place, staff, role) {
+const staffingNeed = (state, place) => (supplyStaff[place] ?? 0) + foodRecoveryStaff(state, place)
+
+function priorityOf(state, place, staff, role) {
   if (place === harborId && /海关|装卸/.test(role) && !(staff.roles[role] ?? 0)) return 1.7
-  const roleMinimum = roleCoverage[place]?.[role] ?? 0
+  const roleMinimum = continuityRoles[place]?.[role] ?? 0
   const staffedRole = staff.roles[role] ?? 0
   if (staffedRole < roleMinimum) return 1.95 + 0.35 * (1 - staffedRole / roleMinimum)
+    + (role === '托育助理' && !staff.count ? 0.38 : 0)
   if (staffedRole - (staff.retiringRoles?.[role] ?? 0) < roleMinimum) return 1.72
   const drivers = driverStaff[place] ?? 0
   if (drivers && /货运司机/.test(role)) {
     if (staffedRole < drivers) return 2 + 0.36 * (1 - staffedRole / drivers)
     if (staffedRole - (staff.retiringRoles?.[role] ?? 0) < drivers) return 1.82
   }
-  const floor = supplyStaff[place] ?? 0
-  if (staff.count < floor) return 1 + 0.72 * (1 - staff.count / floor)
+  const floor = staffingNeed(state, place)
+  if (staff.count + staff.held < floor) return (foodRecoveryStaff(state, place) ? 2.05 : 1.16) + 0.72 * (1 - (staff.count + staff.held) / floor)
   if (staff.count + staff.held - staff.retiring < floor) return 0.95
   return staff.count < (staffingFloor[place] ?? 0) ? 0.45 : 0
 }
@@ -178,7 +185,7 @@ export function marketPostings(state, index = staffIndex(state)) {
     for (const role of new Set(rolesAt(place))) {
       const openings = Math.min(seats, roleLimit(place, role) - (staff.roles[role] ?? 0))
       if (openings < 1) continue
-      postings.push({ place: place.id, role, openings, unitSeats: seats, priority: priorityOf(place.id, staff, role),
+      postings.push({ place: place.id, role, openings, unitSeats: seats, priority: priorityOf(state, place.id, staff, role),
         retiring: staff.retiring, ...qualificationFor(place.id, role) })
     }
   }
@@ -212,8 +219,16 @@ const ids = { apply: 'career-application', accept: 'career-accept', decline: 'ca
   restitution: 'career-restitution', retire: 'career-retire', renew: 'career-accept', changeShift: 'career-shift', volunteer: 'career-volunteer' }
 
 const driverSuccession = job => driverStaff[job.place] && /货运司机/.test(job.role) && job.priority >= 1.8
+const supervisedSuccession = job => Boolean(continuityRoles[job.place]?.[job.role]) && job.priority >= 1.7
+  && (job.field === 'clinical' || job.field === 'teaching')
 
 export function canLeadCareerTraining(person, option) {
+  if (option.supervisedField) {
+    if (person.work !== option.destination || !hasJob(person) || person.age >= RETIREMENT_AGE || person.needs.health < 38) return false
+    if (option.supervisedField === 'teaching') return canTeach(person)
+    return qualificationFor(person.work, person.role).field === option.supervisedField
+      && (person.career.skills?.[option.supervisedField] ?? 0) >= 40
+  }
   if (!option.driverPlacement) return canTeach(person)
   return person.age < RETIREMENT_AGE && person.work === option.destination && /货运司机/.test(person.role)
     && (person.career.skills?.driving ?? 0) >= 18 && (person.career.days ?? 0) >= 90 && person.needs.health >= 38
@@ -241,13 +256,14 @@ function candidateForJob(person, posting, type, commute, leavingCost) {
   const fitReward = 15 * match.fit + 21 * posting.priority + (preferred ? 5 : 0)
     + (person.career.focus === 'exploration' && trial ? 8 : 0)
     + (driverSuccession(posting) ? person.work === posting.place ? 28 : 11 : 0)
+    + (supervisedSuccession(posting) ? 12 : 0)
   const shared = `空缺 ${posting.openings} · ${qualificationNames[posting.field]} ${match.hours.toFixed(1)}／${match.minimum} 小时`
     + (posting.retiring ? ` · ${posting.retiring} 位职员进入退休交接年` : '')
   const transitionCost = person.work === posting.place ? leavingCost * 0.35 : leavingCost
   return offer('apply', person, trial ? `申请试岗 · ${title}` : `投递 · ${title}`,
     wageNeed + fitReward - commute * 0.046 - transitionCost - (trial ? 4 : 0), {
       suffix: `${posting.place}:${posting.role}:${type}`, place: posting.place, role: posting.role, mode: type, choiceGroup: 'career-applications',
-      destination: hiringDesk, duration: 20, source: shared, match, priority: posting.priority, commute,
+      destination: hiringDesk, duration: 20, source: shared, match, priority: posting.priority, commute, field: posting.field,
       odds: match.eligible ? clamp(0.22 + match.fit * 0.73 + posting.priority * 0.12 + (trial ? 0.09 : 0), 0.08, 0.98) : 0,
     })
 }
@@ -269,8 +285,8 @@ export function careerOptions(context, person, postings, index, condensed = fals
   const pressure = person.mood.stress
   const currentStaff = index.get(person.work)
   const driver = /货运司机/.test(person.role) && (currentStaff?.roles[person.role] ?? Infinity) <= (driverStaff[person.work] ?? 0)
-  const trade = (currentStaff?.roles[person.role] ?? Infinity) <= (roleCoverage[person.work]?.[person.role] ?? 0)
-  const critical = currentStaff && (driver || trade || currentStaff.count <= (supplyStaff[person.work] ?? 0)) ? 22 : 0
+  const trade = (currentStaff?.roles[person.role] ?? Infinity) <= (continuityRoles[person.work]?.[person.role] ?? 0)
+  const critical = currentStaff && (driver || trade || currentStaff.count <= staffingNeed(state, person.work)) ? 22 : 0
   const former = dayApplications(state, person).find(row => row.status === 'started' && row.place === person.work)
   const paidDays = career.tenureDays ?? 0
   const leavingCost = worker ? 18 + critical + (paidDays < 70 ? 16 : 0) - Math.max(0, pressure - 52) * 0.38
@@ -285,6 +301,7 @@ export function careerOptions(context, person, postings, index, condensed = fals
     const payout = (item.incumbent ? 47 : worker ? 15 : 34) + (worker ? shortCash * 0.14 : shortCash * 0.95) + item.fit * 14
       + item.priority * 14 - item.commute * 0.044 - transitionCost + deadline
       + (driverSuccession(item) && person.work === item.place ? 18 : 0)
+      + (supervisedSuccession({ ...item, field: qualificationFor(item.place, item.role).field }) ? 15 : 0)
     const reply = { applicationId: item.id, suffix: item.id, expires: item.expires, source: `${item.reviewerName}已发出录用，有效期内预留一席`,
       trigger: { type: 'employment-offer', time: item.reviewedAt, actorId: item.reviewerId, actorName: item.reviewerName,
         actorAction: `审核并发出${title}的录用`, place: item.place } }
@@ -301,17 +318,20 @@ export function careerOptions(context, person, postings, index, condensed = fals
   if (active.length < laborRules.applicationLimit && time >= lastRecruiting + interval) {
     const viable = []
     const blockedFields = new Map()
+    const commutes = new Map()
     const limit = person.car ? 310 : 240
     for (const job of postings) {
       if (job.place === person.work && job.role === person.role || active.some(row => row.place === job.place && row.role === job.role)
         || previous.some(row => row.place === job.place && row.role === job.role && row.closedAt >= time - 5 * DAY)) continue
-      const commute = routeDistance(person.home, job.place)
+      if (!commutes.has(job.place)) commutes.set(job.place, context.employmentCommute?.(person, job.place) ?? routeDistance(person.home, job.place))
+      const commute = commutes.get(job.place)
       if (commute > limit && !(job.priority >= 1 && commute <= 350)) continue
       const regular = candidateForJob(person, job, 'regular', commute, leavingCost)
       if (!regular.match.eligible) {
         if (job.hours && regular.match.hours < job.hours) {
           const old = blockedFields.get(job.field)
-          if (!old || regular.score > old.score) blockedFields.set(job.field, regular)
+          const trainingValue = option => option.score + (supervisedSuccession(option) ? 21 : 0)
+          if (!old || trainingValue(regular) > trainingValue(old)) blockedFields.set(job.field, regular)
         }
         continue
       }
@@ -340,14 +360,18 @@ export function careerOptions(context, person, postings, index, condensed = fals
     if (time >= (career.lastTrainingAt ?? -Infinity) + DAY) {
       for (const [field, target] of [...blockedFields.entries()].sort(([, a], [, b]) => b.score - a.score).slice(0, 3)) {
         const workshop = driverSuccession(target) ? drivingWorkshop(context, person, target.place) : null
-        const destination = workshop ?? campus
+        const supervised = supervisedSuccession(target)
+        const practicum = supervised ? [...index.trainingSites[field]].map(id => [id, routeDistance(person.home, id)])
+          .filter(([, distance]) => distance <= limit).sort((a, b) => a[1] - b[1])[0]?.[0] : null
+        const destination = workshop ?? practicum ?? campus
         if (!Number.isFinite(routeDistance(person.home, destination))) continue
-        const succession = workshop ? (person.work === target.place ? 54 : 19) : 0
+        const succession = workshop ? (person.work === target.place ? 54 : 19) : supervised ? (critical ? 23 : 46) : 0
         const boost = (worker ? 6 : 14) + (career.focus === 'training' ? 9 : 0)
-        const label = workshop ? `报名参加${places[workshop].name}的司机接班实训` : `在职业工坊参加${qualificationNames[field]}`
+        const label = workshop ? `参加${places[workshop].name}的司机接班实训`
+          : supervised ? `在${places[destination].name}参加${target.role}接班课程` : `在职业工坊参加${qualificationNames[field]}`
         options.push(offer('train', person, label, boost + target.priority * 13 - leavingCost * 0.35 + succession,
-          { suffix: field, field, duration: laborRules.trainingMinutes, destination, effects: { fulfillment: 7, energy: -4 },
-            driverPlacement: workshop ? target.place : null,
+          { suffix: field, field, duration: supervised ? 105 : laborRules.trainingMinutes, destination, effects: { fulfillment: 7, energy: -4 },
+            driverPlacement: workshop ? target.place : null, supervisedField: practicum ? field : null, continuityTraining: supervised,
             source: `为${places[target.place].name}的${target.role}准备 · 目标 ${target.match.minimum} 小时`, targetHours: target.match.minimum }))
       }
     }
@@ -391,7 +415,7 @@ export function careerOptions(context, person, postings, index, condensed = fals
     options.push(offer('selfStudy', person, '去图书馆自主学习，整理实践笔记', 5 + person.traits.ambition * 12
       + (career.focus === 'selfStudy' ? 12 : 0), { destination: 'library_west', effects: { fulfillment: 9 }, duration: 36 }))
   }
-  if (career.savings >= 140 && facilities.some(site => site.privateLot && !state.urban.assets[site.id].active)
+  if (career.savings >= 150 && facilities.some(site => site.privateLot && !state.urban.assets[site.id].active && !state.urban.finance.ledger.enterprises?.[site.id])
     && time >= (career.lastBusinessAt ?? 0) + 30 * DAY) {
     options.push(offer('startBusiness', person, '到镇政厅申请自筹资金开店', 6 + person.traits.ambition * 19 - leavingCost * 0.3,
       { destination: hiringDesk, duration: 25, source: '需要地块、积蓄及实际施工，完成前维持原安排' }))
@@ -470,13 +494,34 @@ function replyToOffer(context, person, option) {
   return success(detail)
 }
 
+function careerDestinationAvailable(context, person, { destination }, day) {
+  return context.careerSiteOpen(destination, day * DAY + 780)
+    && context.routeDistance(person.home, destination) <= (person.car ? 310 : 240)
+}
+
+// A prospective short lesson needs a trainable vacancy and an instructor, not an enrollment seat.
+export function trainingAvailable(context, person) {
+  if (!canSeek(person)) return false
+  const { state } = context
+  const day = dayOf(state.time)
+  const index = staffIndex(state)
+  // A commute estimate can lazily initialize a vehicle; keep this query read-only.
+  const learner = person.car && !person.electricCar ? { ...person } : person
+  return careerOptions(context, learner, marketPostings(state, index), index, true).some(option => option.type === 'train'
+    && canReviewCareer(person, state.time, option) && careerDestinationAvailable(context, person, option, day)
+    && state.residents.some(mentor => mentor !== person && mentor.work === option.destination && hasJob(mentor)
+      && mentor.age < RETIREMENT_AGE && mentor.needs.health >= 38 && !(mentor.medicalLeaveDay > day) && canLeadCareerTraining(mentor, option)))
+}
+
 export function vocationalAvailable(context, person) {
-  const { state, routeDistance } = context
+  const { state, routeDistance, careerSiteOpen } = context
+  const day = dayOf(state.time)
   const asset = state.urban.assets[campus]
   const students = state.residents.filter(other => other.work === campus && other.kind === 'student')
-  return asset.active && students.length < asset.capacity && students.filter(other => other.age >= 18).length < 12
+  return asset.active && careerSiteOpen(campus, day * DAY + 720)
+    && students.length < asset.capacity && students.filter(other => other.age >= 18).length < 12
     && Number.isFinite(routeDistance(person.home, campus))
-    && state.residents.some(other => other.work === campus && canTeach(other))
+    && state.residents.some(other => other.work === campus && schoolTeacherAvailable(context, other, day))
 }
 
 export function beginVocational(context, person) {
@@ -495,9 +540,16 @@ function activeAt(roster, place, predicate = () => true) {
   return (roster.get(place) ?? []).filter(predicate)
 }
 
-function trainingMentor(roster, person, option, day) {
+function mentorMinutes(mentor, day, shifts) {
+  const available = shifts ? (shifts.get(mentor.id) ?? 0) * 0.43 : 105
+  const used = mentor.career.lastContinuityLesson?.day === day ? mentor.career.lastContinuityLesson.minutes : 0
+  return Math.min(105, available) - used
+}
+
+function trainingMentor(roster, person, option, day, shifts) {
   return activeAt(roster, option.destination ?? campus, mentor => mentor !== person && canLeadCareerTraining(mentor, option)
-    && (!option.driverPlacement || mentor.career.lastDrivingLessonDay !== day))[0]
+    && (!option.driverPlacement || mentor.career.lastDrivingLessonDay !== day)
+    && (!option.continuityTraining || mentorMinutes(mentor, day, shifts) >= 32))[0]
 }
 
 function requestFamilySupport(context, person, sponsorId) {
@@ -525,7 +577,7 @@ function requestFamilySupport(context, person, sponsorId) {
   return success(detail)
 }
 
-export function executeCareerAction(context, person, option, roster, actualMinutes = option.duration) {
+export function executeCareerAction(context, person, option, roster, actualMinutes = option.duration, shifts) {
   const { state, lookup } = context
   const { career } = person
   if (!canSeek(person) || career.change) return failed('当前身份或已确认的安排发生变化。')
@@ -541,7 +593,7 @@ export function executeCareerAction(context, person, option, roster, actualMinut
       const staffing = staffIndex(state).get(person.work)
       const reviewer = availableReviewer(context, roster, person.work, person.id)
       career.lastFlexibleAt = state.time
-      if (!reviewer || !career.flexible && staffing.count <= (supplyStaff[person.work] ?? 1)) {
+      if (!reviewer || !career.flexible && staffing.count <= Math.max(1, staffingNeed(state, person.work))) {
         entry(context, person, '班次申请未批准', '当前轮班人数不足或缺少能审核的人员。', { place: person.work })
         return failed('当前轮班人数不足或缺少能审核的人员。')
       }
@@ -554,7 +606,12 @@ export function executeCareerAction(context, person, option, roster, actualMinut
   }
   if (option.type === 'train') {
     const day = dayOf(state.time)
-    const mentor = trainingMentor(roster, person, option, day)
+    const mentor = trainingMentor(roster, person, option, day, shifts)
+    if (option.continuityTraining && mentor) {
+      const used = mentor.career.lastContinuityLesson?.day === day ? mentor.career.lastContinuityLesson.minutes : 0
+      actualMinutes = Math.min(actualMinutes, mentorMinutes(mentor, day, shifts))
+      if (actualMinutes >= 32) mentor.career.lastContinuityLesson = { day, minutes: used + actualMinutes }
+    }
     if (!mentor || actualMinutes < 32) return failed('未形成可核实的实训课时。')
     const field = option.field
     const before = career.skills[field] ?? 0
@@ -564,6 +621,7 @@ export function executeCareerAction(context, person, option, roster, actualMinut
       mentor.career.lastDrivingLessonDay = day
       career.nextReviewAt = dateAfter(state.time, career.skills[field] >= option.targetHours ? 2 : 5)
     }
+    if (option.continuityTraining) career.nextReviewAt = dateAfter(state.time, career.skills[field] >= option.targetHours ? 1 : 3)
     const detail = `${mentor.name}带教 ${Math.round(actualMinutes)} 分钟，${qualificationNames[field]}累计 ${career.skills[field].toFixed(1)} 小时。`
     entry(context, person, before < option.targetHours && career.skills[field] >= option.targetHours ? '职业资格' : '实训', detail,
       { place: option.destination ?? campus, field, mentorId: mentor.id, minutes: actualMinutes })
@@ -656,7 +714,7 @@ function reviewApplications(context, roster) {
   const pending = records.filter(row => row.status === 'submitted' && row.readyAt <= state.time).map(item => {
     const person = lookup(item.residentId)
     return { item, person, match: person && profileFit(person, qualificationFor(item.place, item.role)),
-      priority: priorityOf(item.place, index.get(item.place), item.role) }
+      priority: priorityOf(state, item.place, index.get(item.place), item.role) }
   }).sort((a, b) => (b.priority - a.priority) * 0.34 + (b.match?.fit ?? 0) - (a.match?.fit ?? 0) || a.item.time - b.item.time)
   const performed = new Map()
   for (const { item, person, match } of pending) {
@@ -667,7 +725,7 @@ function reviewApplications(context, roster) {
     const reviewer = availableReviewer(context, roster, item.place, person.id, performed)
     if (!reviewer) continue
     performed.set(reviewer.id, (performed.get(reviewer.id) ?? 0) + 1)
-    const priority = priorityOf(item.place, index.get(item.place), item.role)
+    const priority = priorityOf(state, item.place, index.get(item.place), item.role)
     const available = canReserve(state, item, index)
     const currentTrial = person.work === item.place && trialPassed(person)
     const valid = match.eligible && available && (!item.incumbent || currentTrial)
@@ -844,8 +902,8 @@ function canReviewCareer(person, time, option) {
     || ['accept', 'decline', 'renew', 'consider', 'stay', 'resign', 'retire', 'restitution'].includes(option.type)
 }
 
-export function advanceLabor(context, roster, summarized) {
-  const { state, lookup, routeDistance } = context
+export function advanceLabor(context, roster, summarized, shifts) {
+  const { state } = context
   startContracts(context)
   reviewApplications(context, roster)
   reviewOffenses(context, activeAt(roster, 'order_station'))
@@ -856,6 +914,10 @@ export function advanceLabor(context, roster, summarized) {
     if (person.age < 18) continue
     if (day % 7 === 0) settleFormerWages(state, person)
     const { career } = person
+    if (hasJob(person) && state.urban.finance.ledger.enterprises?.[person.work]?.status === 'exited') {
+      const place = leaveJob(context, person, 'closure', '原经营场所停业')
+      entry(context, person, '单位停业', `${places[place].name}停止营业，欠付工资继续保留为债权。`, { place })
+    }
     if (career.support?.nextAt <= state.time && !hasJob(person) && person.kind === 'adult') {
       requestFamilySupport(context, person, career.support.by)
       if (career.support?.nextAt <= state.time) career.support = null
@@ -865,14 +927,17 @@ export function advanceLabor(context, roster, summarized) {
     career.nextReviewAt = dateAfter(state.time, period + Math.floor(seededUnit(person.development.seed, `review-again:${day}`) * 4))
     const options = careerOptions(context, person, postings, index, true).filter(item => {
       if (!canReviewCareer(person, state.time, item)) return false
-      if (item.type === 'train') return Boolean(trainingMentor(roster, person, item, day))
+      if (item.type === 'train') return Boolean(trainingMentor(roster, person, item, day, shifts))
       if (item.type === 'study') return activeAt(roster, campus, canTeach).length > 0
       if (item.type === 'volunteer') return activeAt(roster, item.destination).length > 0
       return true
-    }).filter(item => context.careerSiteOpen(item.destination, day * DAY + 780) && routeDistance(person.home, item.destination) <= (person.car ? 310 : 240))
+    }).filter(item => careerDestinationAvailable(context, person, item, day))
     if (!options.length) continue
     const chosen = planCareer(context, person, options)
-    if (chosen) executeCareerAction(context, person, chosen, roster)
+    if (chosen) {
+      const result = executeCareerAction(context, person, chosen, roster, chosen.duration, shifts)
+      if (!result.ok && chosen.continuityTraining) career.nextReviewAt = dateAfter(state.time, 2)
+    }
     const deadline = dayApplications(state, person).filter(item => item.status === 'offered').map(item => item.expires - DAY)
     if (deadline.length) career.nextReviewAt = Math.max(dateAfter(state.time, 1), Math.min(career.nextReviewAt, ...deadline))
   }
@@ -887,6 +952,10 @@ export function advanceLabor(context, roster, summarized) {
   }
 }
 
+const adultPlanActions = { caregiver: 'assist', volunteer: 'volunteer', pause: 'pause', business: 'startBusiness' }
+const adultPlanDays = 14
+const adultPlanBonus = 8
+
 export function createCareerPlanner(context) {
   let cached = { time: -1, revision: -1 }
   return person => {
@@ -897,7 +966,15 @@ export function createCareerPlanner(context) {
       const index = staffIndex(state)
       cached = { time: state.time, revision, index, postings: marketPostings(state, index), book: state.urban.labor }
     }
-    return careerOptions(context, person, cached.postings, cached.index)
+    const options = careerOptions(context, person, cached.postings, cached.index)
       .filter(item => item.type !== 'stay' && canReviewCareer(person, state.time, item))
+    const path = person.development?.path
+    const elapsed = state.time - path?.time
+    const type = path?.chosen === person.career.focus && elapsed >= 0 && elapsed < adultPlanDays * DAY
+      ? adultPlanActions[path.chosen] : null
+    if (!type) return options
+    return options.map(item => item.type === type && state.urban.assets[item.destination]?.active
+      && Number.isFinite(context.routeDistance(person.home, item.destination))
+      ? { ...item, score: item.score + adultPlanBonus, source: [item.source, '近期的成年起步计划'].filter(Boolean).join(' · ') } : item)
   }
 }

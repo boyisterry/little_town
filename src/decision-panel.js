@@ -56,12 +56,11 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
     const picked = plan.options.find(option => option.id === plan.chosenId)
     if (!picked) return ''
     const comparison = shown.find(option => option.id !== plan.chosenId)
-    const top = shown[0]
     const sampled = Number.isFinite(picked.probability)
     const first = picked.forecast
     const primary = first?.terms.filter(([, points]) => points > 0).sort((a, b) => b[1] - a[1]).slice(0, 2) ?? []
     const reason = plan.engine === 'model' ? (plan.reason || '已从本轮符合条件的候选中选定。')
-      : sampled ? `按本轮权重抽样，${picked.id === top?.id ? '抽中了概率最高的行动' : `本次抽中概率为 ${probability(picked.probability)}`}。`
+      : sampled ? `按本轮权重抽样，这个具体方案被抽中的概率为 ${probability(picked.probability)}。`
         : `上次评估记录了 ${picked.visits} 次访问。`;
     const outsideList = !shown.some(option => option.id === picked.id)
     return `<section class="decision-verdict">
@@ -75,7 +74,7 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
       ${plan.execution ? `<p class="decision-verdict-outcome">${safe(plan.execution)}</p>` : ''}
       ${comparison ? `<div class="decision-compare">
         <span><strong>${sampled ? '本地选择概率' : '本轮回报'}</strong><b>${sampled ? safe(probability(picked.probability)) : decimal(picked.score)}</b></span>
-        <span><strong>${picked.id === top?.id ? '次选' : '概率最高项'}</strong><b>${sampled ? safe(probability(comparison.probability)) : decimal(comparison.score)}</b></span>
+        <span><strong>另一具体方案</strong><b>${sampled ? safe(probability(comparison.probability)) : decimal(comparison.score)}</b></span>
       </div>` : ''}
       ${outsideList ? `<button type="button" class="text-button" data-action="decision-option" data-value="${safe(picked.id)}" aria-expanded="${focus === picked.id}">查看本次已选行动</button>
         ${focus === picked.id ? optionDetails(resident, picked) : ''}` : ''}
@@ -100,6 +99,7 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
       ${option.facts?.length ? evidenceRows(option.facts.map(fact => [fact.key, fact.value])) : ''}
       ${review ? `<div class="decision-sampling">
         <span>预计 ${formatClock(review.arrival)} 到达 · ${review.duration} 分钟活动</span>
+        ${option.groupProbability > option.probability ? `<span>这个时长方案的抽样概率 ${safe(probability(option.probability))}</span>` : ''}
         <span>${review.probabilityLabel ?? '估计执行成功率'} ${Math.round(review.chance * 100)}% · ${option.visits ? `推演成功 ${option.successes}／${option.visits}` : '依据首步估值及本轮后续回报基线'}</span>
         <span>用于本轮选择的估计回报 ${decimal(option.score)}</span>
         ${option.perturbation === undefined ? '' : `<span>本轮微扰 ${shift > 0 ? '+' : ''}${shift.toFixed(3)} 个百分点</span>`}
@@ -116,6 +116,7 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
   function listOptions(resident, options, focus) {
     const maximum = Math.max(0.0001, ...options.map(option => option.probability ?? option.visits))
     return `<div class="decision-options">${options.map(option => {
+      const mass = option.groupProbability ?? option.probability;
       const selected = option.id === resident.plan.chosenId;
       const expanded = focus === option.id;
       const fallback = describeNode(option.nodeId);
@@ -124,11 +125,11 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
       return `<article class="decision-option${selected ? ' is-chosen' : ''}">
         <button type="button" class="decision-option-toggle" data-action="decision-option" data-value="${safe(option.id)}" aria-expanded="${expanded}">
           <span><strong>${safe(option.label)}</strong><small>${safe(brief || '')}</small></span>
-          <span class="decision-option-score"><b>${selected ? '已选 · ' : ''}${Number.isFinite(option.probability)
-            ? safe(probability(option.probability)) : decimal(option.score)}</b><small>${option.visits} 次访问</small></span>
+          <span class="decision-option-score"><b>${selected ? '已选 · ' : ''}${Number.isFinite(mass)
+            ? safe(probability(mass)) : decimal(option.score)}</b><small>${option.visits ? `${option.visits} 次访问` : '仅估值'}</small></span>
           ${icon(expanded ? 'ChevronDown' : 'ChevronRight', 15)}
         </button>
-        <div class="branch-track"><i style="width:${(option.probability ?? option.visits / maximum) * 100}%"></i></div>
+        <div class="branch-track"><i style="width:${(mass ?? option.visits / maximum) * 100}%"></i></div>
         ${expanded ? optionDetails(resident, option) : ''}
       </article>`;
     }).join('')}</div>`
@@ -140,6 +141,9 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
     const options = plan.options ?? []
     const shown = topChoices(options)
     const count = plan.candidateCount ?? options.length
+    const variantLabel = plan.visitedCount != null ? '具体方案 · 访问／可行'
+      : plan.candidateCount != null ? '可行方案' : '已记录方案'
+    const rankingLabel = shown.every(option => Number.isFinite(option.groupProbability)) ? '安排总概率' : '已记录概率'
     const context = plan.facts?.length ? `<section class="decision-context">
       <button type="button" data-action="decision-context" class="decision-context-toggle" aria-expanded="${decisionContext}">
         ${icon('List', 14)}本轮依据的居民状态和城镇条件${icon(decisionContext ? 'ChevronDown' : 'ChevronRight', 14)}
@@ -166,12 +170,14 @@ export function createDecisionPanel({ state, town, icon, safe, portrait, formatC
               ${entry.trigger ? triggerDetail(entry.trigger) : ''}</li>`).join('')}</ol>` : empty('该居民的较早轮次将在此记录。'))
         : explanation(resident, shown, decisionOption) + context + heading('可选行动',
           `<span class="section-meta">${shown.length === visibleChoiceLimit && Number.isFinite(shown[0].probability)
-            ? '选择概率前六项' : `${shown.length} 项可执行安排`}</span>`)
+            ? `按${rankingLabel}展示前六项` : `${shown.length} 项可执行安排`}</span>`)
+          + (plan.reportableGroupCount == null ? '' : `<p class="network-note">本轮有 ${plan.reportableGroupCount} 项独立安排的概率达到 1%。</p>`)
           + listOptions(resident, shown, decisionOption)
     return `<div class="tree-summary">${portrait(resident, true)}<div><strong>${safe(resident.name)}</strong>
       <p>${safe(resident.role)} · 全镇共享 ${town.tree.leaves.toLocaleString('zh-CN')} 个预设行动分支和 ${town.tree.eventTemplates} 个动态模板</p></div></div>
-      <div class="tree-metrics"><div><strong>${count}</strong><span>本轮评估可选项</span></div>
-        <div><strong>${plan.iterations}</strong><span>独立模拟次数</span></div><div><strong>${plan.depth ?? '—'}</strong><span>实际展开深度</span></div></div>
+      <div class="tree-metrics"><div><strong>${plan.visitedCount == null ? count : `${plan.visitedCount}/${count}`}</strong><span>${variantLabel}</span></div>
+        <div><strong>${plan.visitedGroupCount == null ? '—' : `${plan.visitedGroupCount}/${plan.candidateGroupCount}`}</strong><span>独立安排 · 访问／可行</span></div>
+        <div><strong>${plan.iterations}</strong><span>模拟次数 · 深度 ${plan.depth ?? '—'}</span></div></div>
       <div class="civic-tabs decision-tabs">${tabs.map(([id, label]) =>
         `<button type="button" data-action="decision-tab" data-value="${id}" aria-pressed="${decisionTab === id}">${label}${id === 'peers' && peers.length + pending.length ? ' ' + (peers.length + pending.length) : ''}</button>`).join('')}</div>
       ${content}`

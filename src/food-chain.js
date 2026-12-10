@@ -1,7 +1,8 @@
-import { places } from './world-data.js'
+import { agriculturalLand, drivingMinutes, places, routeBetween } from './world-data.js'
 import { calendarAt, DAY_MINUTES as DAY } from './demographic-rates.js'
 import { setMood } from './population.js'
-import { availableUtility, drawUtility, waterPoints } from './utility-network.js'
+import { availableUtility, cookingPowerPerPortion, drawDispersedWater, drawKitchenPower, drawUtility, kitchenPower, transferWater, waterPoints } from './utility-network.js'
+import { discardStoredWater, returnWater } from './urban-utilities.js'
 import { addFoodWaste, industryStock, recordIndustrialProduction, useGoods } from './urban-industry.js'
 import { householdPurchase, recordConsignment, settleConsignment, settleWholesale, wholesaleCapacity } from './town-finance.js'
 import { inspect } from './quality-control.js'
@@ -21,7 +22,7 @@ export const foodTypes = {
   dairy: { name: '乳品', days: 4, price: 0.081, weight: 0.055, nutrition: 'dairy', fresh: true },
 }
 export const foodSupplies = { ...foodTypes, feed: { name: '饲料', days: 24 } }
-export const foodProducers = {
+const coreProducers = {
   farm_north: { output: { grain: 0.77, legume: 0.23 }, rate: 0.78, water: 0.38, storage: 350 },
   orchard_west: { output: { fruit: 1 }, rate: 0.37, water: 0.37, storage: 205 },
   greenhouse_north: { output: { vegetable: 1 }, rate: 0.46, water: 0.25, power: 0.16, storage: 255 },
@@ -30,9 +31,19 @@ export const foodProducers = {
   dairy_south: { output: { dairy: 0.77, beef: 0.23 }, rate: 0.29, water: 0.27, power: 0.12, feed: 0.39, storage: 155 },
   fishery_river: { output: { fish: 1 }, rate: 0.27, water: 0.31, power: 0.22, feed: 0.28, storage: 135 },
 }
+export const agriculturalCooperatives = {
+  grain: 'farm_north', vegetable: 'greenhouse_north', fruit: 'orchard_west', dairy: 'dairy_south', pork: 'pig_farm', poultry: 'poultry_south',
+}
+const landYield = { grain: 26, vegetable: 36, fruit: 24, dairy: 12, pork: 24, poultry: 29 }
+export const foodProducers = { ...coreProducers, ...Object.fromEntries(Object.entries(agriculturalLand).map(([id, land]) => {
+  const template = coreProducers[agriculturalCooperatives[land.use]]
+  return [id, { ...template, rate: template.rate * 1.45, storage: template.storage * 1.4, land: land.use,
+    dailyYield: land.hectares * landYield[land.use] }]
+})) }
 export const foodWarehouses = Object.values(places).filter(place => place.foodWarehouse).map(place => place.id)
 export const foodProcessors = ['feed_mill', 'processing_south', 'food_processor']
 export const foodWorksites = [...Object.keys(foodProducers), ...foodProcessors]
+export const foodInspectionFloor = id => foodProducers[id] ? 28 : foodProcessors.includes(id) ? 34 : 0
 export const fiberWorksites = ['flax_farm', 'wool_ranch']
 export const maxFoodPrice = Math.max(...Object.values(foodTypes).map(type => type.price))
 const groups = Object.keys(foodTypes)
@@ -42,6 +53,8 @@ const coldstore = 'coldstore_south'
 const mill = 'feed_mill'
 const processor = 'food_processor'
 const southProcessor = 'processing_south'
+const rationProcessors = [processor, southProcessor]
+const rationLimit = 75
 const fleet = Array.from({ length: 11 }, (_, index) => `food-${index + 1}`)
 export const foodRetailers = Object.values(places).filter(place => ['market', 'meal'].includes(place.service))
 export const foodMarkets = foodRetailers.filter(place => place.service === 'market')
@@ -73,7 +86,7 @@ function storeBatches(stock, batches) {
   for (const batch of batches) {
     if (batch.units <= tiny) continue
     const existing = stock.find(item => item.group === batch.group && item.expires === batch.expires && item.origin === batch.origin
-      && Boolean(item.raw) === Boolean(batch.raw) && item.consignmentSource === batch.consignmentSource)
+      && Boolean(item.raw) === Boolean(batch.raw) && Boolean(item.prepared) === Boolean(batch.prepared) && item.consignmentSource === batch.consignmentSource)
     if (existing) existing.units += batch.units
     else stock.push({ ...batch })
   }
@@ -82,7 +95,7 @@ function storeBatches(stock, batches) {
 export function createFoodChain(amount, time) {
   const sites = Object.fromEntries([...foodWorksites, 'wool_ranch', ...foodWarehouses, ...foodRetailers.map(place => place.id)]
     .map(id => [id, { batches: [], sold: 0, received: 0, sales: 0, used: 0, lost: 0, totalOutput: {}, last: null }]))
-  const retail = foodRetailers.filter(place => !place.planned)
+  const retail = foodRetailers.filter(place => !place.planned && !place.urbanExtension)
   const capacity = retail.reduce((sum, place) => sum + storeSize(place.id), 0)
   const primary = Math.min(storeSize(farm), amount * 0.22)
   const middle = Math.min(storeSize(depot), amount * 0.27)
@@ -96,7 +109,8 @@ export function createFoodChain(amount, time) {
     for (const [id, spec] of Object.entries(foodProducers)) if (spec.feed) sites[id].batches = outputBatches({ feed: 1 }, 12, time)
     for (const place of retail) sites[place.id].batches = makeBatches((amount - primary - middle - south) * storeSize(place.id) / capacity, time)
   }
-  return { sites, claims: {}, receipts: [], spoilage: 0, purchases: 0, delivered: 0, meals: 0, fed: 0, processed: 0,
+  return { sites, claims: {}, receipts: [], spoilage: 0, householdSpoilage: 0, householdDiscarded: 0,
+    purchases: 0, delivered: 0, meals: 0, fed: 0, processed: 0,
     retailDelivered: {}, homeCooked: 0, homeFresh: 0, dineOut: 0, marketBaskets: 0, day: null, lastDay: null }
 }
 
@@ -105,6 +119,8 @@ export function upgradeFoodChain(food, time) {
     food.sites[id] ??= site
     food.sites[id].totalOutput ??= {}
   }
+  food.householdSpoilage ??= 0
+  food.householdDiscarded ??= 0
   food.meals ??= 0
   food.fed ??= 0
   food.processed ??= 0
@@ -147,9 +163,9 @@ export function householdFoodMembers(person, lookup) {
 
 export const foodTarget = members => Math.min(5.45, 0.8 + members.reduce((sum, person) => sum + (person.age < 6 ? 0.48 : person.age < 12 ? 0.62 : 0.77), 0))
 
-export function combinePantry(person, owner, time) {
-  if (person === owner) return
-  purge(person.provisions.pantry, time)
+export function combinePantry(person, owner, time, state) {
+  if (person === owner || person.home !== owner.home) return
+  expireHouseholdBatches(state, person.home, person.provisions.pantry, time)
   storeBatches(owner.provisions.pantry, person.provisions.pantry)
   person.provisions.pantry.length = 0
   owner.provisions.homeWater += person.provisions.homeWater
@@ -162,7 +178,18 @@ export const packedAmount = (person, time) => unitsOf(person.provisions.packedLu
 export const freshAmount = (batches, time) => batches.reduce((sum, batch) =>
   sum + (batch.expires > time && freshReady(batch) ? batch.units : 0), 0)
 export const freshStockAt = (state, place) => freshAmount(state.urban.food.sites[place]?.batches ?? [], state.time)
-export const hasCookingSupply = (power, water, reserve = 0) => power >= 0.028 && (water >= 0.035 || reserve >= 0.035)
+const mealPower = cookingPowerPerPortion
+const mealWater = 0.035
+export const hasCookingSupply = (power, water, reserve = 0) => power >= mealPower && water + reserve >= mealWater
+export const cookingLimit = (power, water, reserve = 0) => Math.min(power / mealPower, (water + reserve) / mealWater)
+export const reserveWaterForCooking = (portion, water) => Math.max(0, mealWater * portion - water)
+export const availableFoodAmount = (batches, time, freshOnly = false, profile) => {
+  let total = 0
+  const accepts = foodFilter(freshOnly, profile)
+  for (const batch of batches) if (batch.expires > time && accepts(batch)) total += batch.units
+  return total
+}
+export const portionsNeedingCooking = (batches, time) => matchingStock(batches, time, batch => !batch.prepared)
 export const foodVolume = (state, place) => unitsOf(state.urban.food.sites[place]?.batches ?? [], state.time)
 export const foodAmount = (state, place) => {
   let total = 0
@@ -191,7 +218,7 @@ function recordOutput(state, worker, batches) {
   const place = worker.work
   const site = state.urban.food.sites[place]
   const stage = foodProducers[place] ? 'raw' : 'production'
-  const passed = state.urban.assets[place].condition >= (stage === 'raw' ? 28 : 34)
+  const passed = state.urban.assets[place].condition >= foodInspectionFloor(place)
   for (const batch of batches) {
     const result = inspect(state, stage, { place, item: batch.group, units: batch.units, person: worker, passed,
       reason: passed ? '核对食品来源、工序与保质时间' : '加工或储存设施状态低于检验线',
@@ -213,11 +240,41 @@ function recordOutput(state, worker, batches) {
 }
 
 const feedOnly = item => item.group === 'feed'
-const feedGrains = item => item.group === 'grain' || item.group === 'legume'
+const feedGrains = item => !item.prepared && (item.group === 'grain' || item.group === 'legume')
 const rawAnimal = item => Boolean(item.raw)
 const retailReady = item => !item.raw && item.group !== 'feed'
-const freshReady = item => retailReady(item) && ['fruit', 'vegetable', 'dairy'].includes(item.group)
+const sealedReady = item => retailReady(item) && Boolean(item.prepared)
+const produceOnly = item => item.group === 'fruit' || item.group === 'vegetable'
+const freshReady = item => retailReady(item) && (item.prepared || produceOnly(item) || item.group === 'dairy')
+const foodProfiles = { staple: feedGrains, produce: produceOnly, protein: item => ['legume', 'pork', 'beef', 'poultry', 'fish', 'egg', 'dairy'].includes(item.group), sealed: sealedReady }
+function foodFilter(freshOnly, profile) {
+  const ready = freshOnly ? freshReady : retailReady
+  const accepts = foodProfiles[profile]
+  return accepts ? item => ready(item) && accepts(item) : ready
+}
 const matchingStock = (batches, time, accepts) => unitsOf(batches.filter(accepts), time)
+
+function prepareRations(state, worker, minutes, site) {
+  const { work: id } = worker
+  const time = state.time
+  const rate = 0.34
+  const yieldRate = 0.92
+  const amount = Math.min(minutes * rate, matchingStock(site.batches, time, feedGrains),
+    availableUtility(state, 'water', id) / 0.19, availableUtility(state, 'power', id) / 0.25,
+    industryStock(state, id, 'essentials') / 0.022, (rationLimit - matchingStock(site.batches, time, sealedReady)) / yieldRate)
+  if (amount <= tiny) return null
+  const input = takeBatches(site.batches, amount, time, 'grain', feedGrains)
+  drawUtility(state, 'water', id, amount * 0.19)
+  drawUtility(state, 'power', id, amount * 0.25)
+  useGoods(state, id, 'essentials', amount * 0.022)
+  const accepted = recordOutput(state, worker, input.map(batch => ({ ...batch, units: batch.units * yieldRate,
+    prepared: true, raw: false, expires: time + DAY * 14 })))
+  accountFood(state, amount - accepted)
+  addFoodWaste(state, id, amount * (1 - yieldRate))
+  state.urban.food.prepared = (state.urban.food.prepared ?? 0) + accepted
+  state.urban.food.processed += amount
+  return { time: amount / rate, units: accepted }
+}
 
 export function runFiberProduction(state, worker, minutes) {
   const place = worker.work
@@ -232,7 +289,8 @@ export function runFiberProduction(state, worker, minutes) {
   const output = Math.min(minutes * (fleece ? 0.058 : 0.145 * (winter ? 0.31 : 1) * (1 - weather.severity * 0.56)),
     Math.max(0, 70 - industryStock(state, place, product)), availableUtility(state, 'water', place) / water, feed / 0.51)
   if (output <= tiny) return
-  drawUtility(state, 'water', place, water * output)
+  if (fleece) drawUtility(state, 'water', place, water * output)
+  else drawDispersedWater(state, place, water * output)
   const inputs = { water: water * output }
   if (fleece) {
     const fed = takeBatches(wool.batches, output * 0.51, time, 'feed', feedOnly)
@@ -251,6 +309,7 @@ export function foodWorkStatus(state, id) {
   const site = state.urban.food.sites[id]
   if (!site) return { needs: [], output: [] }
   const needs = []
+  if (state.urban.assets[id].condition < foodInspectionFloor(id)) needs.push('设备检修与复验')
   if (availableUtility(state, 'water', id) < 0.04) needs.push('净水')
   if ((spec?.power || foodProcessors.includes(id)) && availableUtility(state, 'power', id) < 0.04) needs.push('电力')
   if (spec?.feed && matchingStock(site.batches, state.time, feedOnly) < 0.05) needs.push('饲料')
@@ -274,15 +333,21 @@ export function runFoodProduction(state, worker, minutes) {
   const power = availableUtility(state, 'power', id)
   if (spec) {
     const season = calendarAt(time).season
-    const outdoors = id === farm || id === 'orchard_west'
-    const seasonRate = season === '冬' ? (id === 'orchard_west' ? 0.20 : outdoors ? 0.58 : 0.89)
+    const irrigated = !spec.feed
+    const outdoors = irrigated && id !== 'greenhouse_north' && spec.land !== 'vegetable'
+    const seasonRate = season === '冬' ? (id === 'orchard_west' || spec.land === 'fruit' ? 0.20 : outdoors ? 0.58 : 0.89)
       : season === '秋' && outdoors ? 1.15 : 1
     const amended = !spec.feed && industryStock(state, id, 'compost') > 0.04
-    const amount = Math.min(minutes * spec.rate * seasonRate * (outdoors ? Math.max(0, 1 - weather.severity * 0.71) : 1)
+    const day = Math.floor(time / DAY)
+    const harvested = site.harvest?.day === day ? site.harvest.units : 0
+    const weatherRate = outdoors ? Math.max(0, 1 - weather.severity * 0.71) : 1
+    const landCapacity = spec.dailyYield ? spec.dailyYield * seasonRate * weatherRate - harvested : Infinity
+    const amount = Math.min(minutes * spec.rate * seasonRate * weatherRate
         * (amended ? 1.16 : 1), room, water / spec.water, spec.power ? power / spec.power : Infinity,
-      spec.feed ? matchingStock(site.batches, time, feedOnly) / spec.feed : Infinity)
+      spec.feed ? matchingStock(site.batches, time, feedOnly) / spec.feed : Infinity, landCapacity)
     if (amount <= tiny) return 0
-    drawUtility(state, 'water', id, amount * spec.water)
+    if (irrigated) drawDispersedWater(state, id, amount * spec.water)
+    else drawUtility(state, 'water', id, amount * spec.water)
     if (spec.power) drawUtility(state, 'power', id, amount * spec.power)
     if (spec.feed) {
       const fed = takeBatches(site.batches, amount * spec.feed, time, 'feed', feedOnly)
@@ -290,24 +355,27 @@ export function runFoodProduction(state, worker, minutes) {
       addFoodWaste(state, id, amount * 0.17)
     }
     if (amended) useGoods(state, id, 'compost', amount * 0.014)
+    // The plot produced the crop even if inspection keeps it out of the market.
+    if (spec.dailyYield) site.harvest = { day, units: harvested + amount }
     const accepted = recordOutput(state, worker, outputBatches(spec.output, amount, time, Boolean(spec.feed)))
     if (accepted <= tiny) return 0
     economy.stock.food += accepted
     economy.produced.food += accepted
-    const day = Math.floor(time / DAY)
     const previous = economy.lastProduction.food
     economy.lastProduction.food = { residentId: worker.id, name: worker.name, placeId: id, day, time,
       amount: accepted + (previous?.day === day ? previous.amount : 0), summarized: Boolean(state.era) }
     return accepted
   }
   if (!foodProcessors.includes(id)) return 0
+  const rations = rationProcessors.includes(id) ? prepareRations(state, worker, minutes * 0.5, site) : null
   const feed = id === mill
   const accepts = feed ? feedGrains : rawAnimal
   const rate = feed ? 0.56 : 0.47
   const yieldRate = feed ? 0.88 : 0.93
-  const amount = Math.min(minutes * rate, matchingStock(site.batches, time, accepts),
-    water / 0.18, power / 0.19, feed ? 150 - matchingStock(site.batches, time, feedOnly) : industryStock(state, id, 'essentials') / 0.015)
-  if (amount <= tiny) return 0
+  const amount = Math.min((minutes - (rations?.time ?? 0)) * rate, matchingStock(site.batches, time, accepts),
+    availableUtility(state, 'water', id) / 0.18, availableUtility(state, 'power', id) / 0.19,
+    feed ? 150 - matchingStock(site.batches, time, feedOnly) : industryStock(state, id, 'essentials') / 0.015)
+  if (amount <= tiny) return rations?.units ?? 0
   const input = takeBatches(site.batches, amount, time, 'grain', accepts)
   drawUtility(state, 'water', id, amount * 0.18)
   drawUtility(state, 'power', id, amount * 0.19)
@@ -318,7 +386,7 @@ export function runFoodProduction(state, worker, minutes) {
   accountFood(state, feed ? amount : amount - accepted)
   if (!feed) addFoodWaste(state, id, amount * (1 - yieldRate))
   food.processed += amount
-  return accepted
+  return accepted + (rations?.units ?? 0)
 }
 
 function accountFood(state, amount) {
@@ -334,6 +402,36 @@ function purge(batches, time) {
     batches.splice(index, 1)
   }
   return expired
+}
+
+function expireHouseholdBatches(state, place, batches, time) {
+  const expired = purge(batches, time)
+  if (state && expired > 0) {
+    state.urban.food.householdSpoilage += expired
+    addFoodWaste(state, place, expired)
+  }
+}
+
+function carriedAt(state, person) {
+  return !state?.era && person.mode === 'idle' && places[person.location] ? person.location : person.home
+}
+
+export function disposeProvisions(state, person) {
+  const { provisions } = person
+  const discard = (place, batches) => {
+    expireHouseholdBatches(state, place, batches, state.time)
+    const portions = unitsOf(batches, state.time)
+    state.urban.food.householdDiscarded += portions
+    addFoodWaste(state, place, portions)
+    batches.length = 0
+  }
+  const at = carriedAt(state, person)
+  discard(person.home, provisions.pantry)
+  discard(at, provisions.bag)
+  if (provisions.packedLunch) discard(at, provisions.packedLunch)
+  discardStoredWater(state, person.home, provisions.homeWater)
+  discardStoredWater(state, at, provisions.water)
+  provisions.homeWater = provisions.water = 0
 }
 
 export function checkFoodStorage(state, minutes) {
@@ -388,9 +486,32 @@ function takeBatches(stock, amount, time, preferred = 'grain', accepts = retailR
   return taken
 }
 
+export function projectFoodPortion(stock, amount, time, person, freshOnly = false, profile) {
+  if (!(amount > tiny)) return { stock, portions: [], quantity: 0 }
+  const available = stock.filter(batch => batch.expires > time).map(batch => ({ ...batch }))
+  const portions = takeBatches(available, amount, time, preferredFood(person), foodFilter(freshOnly, profile))
+  return { stock: available, portions, quantity: unitsOf(portions, time) }
+}
+
+const batchPrice = item => foodTypes[item.group].price + (item.prepared ? 0.028 : 0)
+export const basketPrice = basket => basket.reduce((sum, item) => sum + batchPrice(item) * item.units, 0)
+
 export function foodSupplyAlert(state) {
   const { food } = state.urban
-  return food.shortageDays >= 3 || (food.recentFulfillment ?? 1) < 0.89
+  return food.shortageDays >= 1 || (food.recentFulfillment ?? 1) < 0.92
+}
+
+const recoveryStaff = { farm_north: 3, greenhouse_north: 2, orchard_west: 1, feed_mill: 1, food_depot: 1, coldstore_south: 1 }
+
+export function foodRecoveryStaff(state, place) {
+  const food = state.urban.food
+  const shortfall = food.recoveryUntil > state.time
+  if (places[place]?.agriculture) {
+    const latest = food.sites[place]?.last?.time ?? 0
+    const stalled = state.time - latest >= DAY * 18
+    return 1 + Number(shortfall || stalled)
+  }
+  return shortfall ? recoveryStaff[place] ?? 0 : 0
 }
 
 function driverCanWork(state, person) {
@@ -404,18 +525,21 @@ function driverCanWork(state, person) {
   return /货运司机|采购员/.test(person.role)
 }
 
-const cargoFilter = { retail: retailReady, grain: feedGrains, raw: rawAnimal, feed: feedOnly }
+const cargoFilter = { retail: retailReady, grain: feedGrains, raw: rawAnimal, feed: feedOnly, prepared: sealedReady }
 const directGrowers = Object.keys(foodProducers).filter(id => !foodProducers[id].feed)
 const farmRoutes = Object.entries(foodProducers).flatMap(([from, spec]) => spec.feed
   ? [{ from, to: from === 'fishery_river' ? processor : southProcessor, kind: 'raw' }, { from: mill, to: from, kind: 'feed' }]
   : foodWarehouses.map(to => ({ from, to, kind: 'retail' })))
-const coldRoutes = [...farmRoutes, { from: farm, to: mill, kind: 'grain' }, { from: mill, to: 'wool_ranch', kind: 'feed' },
+const coldRoutes = [...farmRoutes, ...directGrowers.filter(from => foodProducers[from].output.grain)
+  .flatMap(from => [mill, ...rationProcessors].map(to => ({ from, to, kind: 'grain' }))),
+  { from: mill, to: 'wool_ranch', kind: 'feed' },
   ...foodWarehouses.flatMap(to => [processor, southProcessor].map(from => ({ from, to, kind: 'retail' })))]
 
 function shipments(state, time, retailStaff) {
   if (time % DAY < 330 || time % DAY > 1200) return []
   const { food, assets } = state.urban
   const alert = foodSupplyAlert(state)
+  const readyDemand = alert || state.urban.weather.severity >= 0.64
   const claims = Object.values(food.claims)
   if (claims.length >= fleet.length) return []
   const stocks = new Map()
@@ -431,34 +555,46 @@ function shipments(state, time, retailStaff) {
     if (!assets[from].active || !assets[to].active || availableUtility(state, 'power', from) < loading) return
     const count = claims.filter(claim => claim.from === from && !claim.cargo)
       .reduce((sum, claim) => sum + claim.units, 0)
-    const target = kind === 'feed' ? 57 : kind === 'grain' ? 101 : kind === 'raw' ? 158 : storeSize(to, state)
+    const target = kind === 'feed' ? 57 : kind === 'grain' ? to === mill ? 101 : 48 : kind === 'raw' ? 158
+      : kind === 'prepared' ? readyDemand ? 40 : 19 : storeSize(to, state)
     const counted = kind === 'retail' ? stock(to) : stock(to, kind)
     const units = Math.min(kind === 'feed' ? 48 : batchSize, stock(from, kind) - count, target - counted - waiting(to), storeSize(to, state) - stock(to) - waiting(to))
-    if (units < (kind === 'retail' ? minimumLoad : 6)) return
-    const market = kind === 'retail' && places[to].service === 'market'
+    const market = ['retail', 'prepared'].includes(kind) && places[to].service === 'market'
+    const minimum = market && alert && counted < target * 0.27 ? 5 : kind === 'retail' ? minimumLoad : 6
+    if (units < minimum) return
     const guaranteed = alert && market && counted + waiting(to) < target * 0.45
     const payable = wholesaleCapacity(state, from, to, 'food', units, undefined, true, guaranteed)
     const consignment = market && counted + payable < target * 0.45
     const order = consignment ? units : payable
-    if (order < (kind === 'retail' ? minimumLoad : 6)) return
+    if (order < minimum) return
     listed.push({ from, to, kind, units: order, priority, loading, guaranteed })
   }
   const needsFeed = stock(mill, 'feed') < 18
   for (const { from, to, kind } of coldRoutes) {
+    if (kind === 'feed' && places[to].agriculture && !state.residents.some(person => person.work === to && person.age < 60)) continue
     const incoming = waiting(to)
     if (kind === 'feed') add(from, to, kind, (to === 'wool_ranch' ? 127 : 162) - stock(to, 'feed') * 1.55 - incoming * 0.83)
-    else if (kind === 'grain') add(from, to, kind, (needsFeed ? 163 : 119) - stock(to, 'grain') * 0.59 - incoming * 0.42)
-    else if (kind === 'raw') add(from, to, kind, 121 + Math.min(23, stock(from, 'raw') * 0.24) - stock(to, 'raw') * 0.31 - incoming * 0.27)
-    else if (stock(to) + incoming < storeSize(to, state) * 0.77) {
+    else if (kind === 'grain') add(from, to, kind, (to === mill ? needsFeed ? 163 : 119 : alert ? 190 : 141)
+      - stock(to, 'grain') * 0.59 - incoming * 0.42)
+    else if (kind === 'raw') {
+      const expiring = food.sites[from].batches.reduce((sum, batch) => sum
+        + (rawAnimal(batch) && batch.expires > time && batch.expires - time < DAY * 2 ? batch.units : 0), 0)
+      const urgency = Math.min(32, expiring * 1.7)
+      add(from, to, kind, 121 + Math.min(23, stock(from, 'raw') * 0.24) + urgency - stock(to, 'raw') * 0.31 - incoming * 0.27)
+    } else if (stock(to) + incoming < storeSize(to, state) * 0.77) {
       const perishable = Number(from !== farm) * 14
       add(from, to, kind, 125 + perishable - stock(to) * 0.16 - incoming * 0.19)
     }
   }
   for (const place of foodRetailers) {
     if (retailStaff && !retailStaff.has(place.id)) continue
+    if (place.urbanExtension && !retailStaff && !(state.services[place.id]?.staff > 0)) continue
     if (place.service === 'meal' && (assets[place.id].condition < 30
       || availableUtility(state, 'power', place.id) < 0.025 || availableUtility(state, 'water', place.id) < 0.025)) continue
     const load = (stock(place.id) + waiting(place.id)) / storeSize(place.id, state)
+    if (place.service === 'market' && place.sheltered) for (const plant of rationProcessors) {
+      add(plant, place.id, 'prepared', (readyDemand ? 225 : 142) - stock(place.id, 'prepared') * 1.5 - waiting(place.id))
+    }
     if (load >= 0.69) continue
     const market = place.service === 'market'
     const urgent = alert && market ? Math.max(0, 0.46 - load) * 180 : 0
@@ -480,15 +616,17 @@ export function foodDeliveryOffers(state, person, time = state.time) {
     const penalty = route => Math.hypot(places[route.from].x - person.x, places[route.from].z - person.z) * 0.16
     return b.priority - a.priority + penalty(a) - penalty(b)
   }).slice(0, 2).map(route => ({
-    id: `food-haul:${route.from}:${route.to}`, nodeId: 'food-haul', destination: route.from, foodTo: route.to,
-    label: `从${places[route.from].name}装运${({ feed: '饲料', raw: '肉乳水产原料', grain: '粮豆原料', retail: '食材' })[route.kind]}到${places[route.to].name}`,
+    id: `food-haul:${route.from}:${route.to}${route.kind === 'prepared' ? ':prepared' : ''}`,
+    nodeId: 'food-haul', destination: route.from, foodTo: route.to, foodKind: route.kind,
+    label: `从${places[route.from].name}装运${({ feed: '饲料', raw: '肉乳水产原料', grain: '粮豆原料', retail: '食材', prepared: '密封即食餐' })[route.kind]}到${places[route.to].name}`,
     duration: 14, bonus: 47 + route.priority * 0.48, source: route.kind === 'feed' ? '养殖场饲料补货工单' : '本地食品配送工单',
   }))
 }
 
 export function claimFoodDelivery(state, person, option, time = state.time, retailStaff) {
   if (!driverCanWork(state, person) || state.urban.food.claims[person.id] || person.medicalLeaveDay > Math.floor(time / DAY)) return null
-  const route = shipments(state, time, retailStaff).find(item => item.from === option.destination && item.to === option.foodTo)
+  const route = shipments(state, time, retailStaff).find(item => item.from === option.destination && item.to === option.foodTo
+    && (!option.foodKind || item.kind === option.foodKind))
   if (!route) return null
   const used = new Set(Object.values(state.urban.food.claims).map(item => item.truck))
   const claim = { ...route, truck: fleet.find(id => !used.has(id)), cargo: null, time: state.time }
@@ -525,7 +663,7 @@ export function deliverFood(context, person, summarized = false) {
     undefined, false, claim.guaranteed)
   const prepaid = takeBatches(claim.cargo, quoted, state.time, 'grain', accepts)
   const paidUnits = unitsOf(prepaid, state.time)
-  const localMarket = claim.kind === 'retail' && places[claim.to].service === 'market'
+  const localMarket = ['retail', 'prepared'].includes(claim.kind) && places[claim.to].service === 'market'
   const deferred = localMarket && foodVolume(state, claim.to) + paidUnits < storeSize(claim.to, state) * 0.45
     ? takeBatches(claim.cargo, room - paidUnits, state.time, 'grain', accepts) : []
   for (const batch of deferred) batch.consignmentSource = claim.from
@@ -544,8 +682,11 @@ export function deliverFood(context, person, summarized = false) {
     reason: '查验到货保质时间与收货数量', sources: [claim.from, ...accepted.map(batch => batch.origin).filter(Boolean)],
     batches: accepted.map(batch => batch.lot).filter(Boolean) })
   const receipt = { driverId: person.id, name: person.name, from: claim.from, to: claim.to, units, checkId: check.id, consigned: units - paidUnits,
-    kind: claim.kind, goods: foodBreakdown(accepted, state.time), time: state.time, summarized }
+    kind: claim.kind, goods: foodBreakdown(accepted, state.time), prepared: matchingStock(accepted, state.time, sealedReady), time: state.time, summarized,
+    meters: routeBetween(claim.from, claim.to, 'car', new Set(state.urban.blocked)).distance }
+  if (places[claim.from].agriculture) food.sites[claim.from].lastShipment = receipt
   if (['market', 'meal'].includes(places[claim.to].service)) {
+    food.preparedDelivered = (food.preparedDelivered ?? 0) + receipt.prepared
     for (const [group, volume] of Object.entries(receipt.goods)) {
       if (volume > tiny) food.retailDelivered[group] = (food.retailDelivered[group] ?? 0) + volume
     }
@@ -590,11 +731,21 @@ export function runDailyFoodFreight(context, workers, budgets, distance, time, r
       const available = budgets.get(person.id) ?? 0
       if (available < 37) continue
       const origin = positions.get(person.id) ?? person.home
-      const [choice] = shipments(state, time, retailStaff).map(route => ({ route,
-        travel: 25 + distance(origin, route.from) / 2.35 + distance(route.from, route.to) / (4.15 * state.urban.weather.speed),
-      })).filter(item => item.travel <= available)
+      const blocked = new Set(state.urban.blocked)
+      const weather = state.urban.weather.speed
+      const [choice] = shipments(state, time, retailStaff).flatMap(route => {
+        const longDistance = places[route.from].urbanExtension || places[route.to].urbanExtension
+        const toPickup = distance(origin, route.from, longDistance ? 'car' : 'walk')
+        const toReceiver = distance(route.from, route.to, 'car')
+        if (!Number.isFinite(toPickup + toReceiver)) return []
+        const drive = (from, to, length, speed) => drivingMinutes({ distance: length,
+          arterial: Math.min(length, routeBetween(from, to, 'car', blocked).arterial) }, speed, weather)
+        const approach = longDistance ? drive(origin, route.from, toPickup, 6.2) : toPickup / 2.35
+        const travel = 25 + approach + drive(route.from, route.to, toReceiver, 4.15)
+        return travel <= available ? [{ route, travel }] : []
+      })
         .sort((a, b) => b.route.priority - a.route.priority - (b.travel - a.travel) * 0.24)
-      if (!choice || !claimFoodDelivery(state, person, { destination: choice.route.from, foodTo: choice.route.to }, time, retailStaff)) continue
+      if (!choice || !claimFoodDelivery(state, person, { destination: choice.route.from, foodTo: choice.route.to, foodKind: choice.route.kind }, time, retailStaff)) continue
       if (loadFood(state, person, true) && deliverFood(context, person, true)) {
         budgets.set(person.id, available - choice.travel)
         positions.set(person.id, choice.route.to)
@@ -612,23 +763,23 @@ export function preferredFood(person) {
     : groups[[...person.id].reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % groups.length]
 }
 
-export function buyFood(state, person, place, summarized = false, amount = basketSize, owner = person, freshOnly = false) {
+export function buyFood(state, person, place, summarized = false, amount = basketSize, owner = person, freshOnly = false, profile) {
   const site = state.urban.food.sites[place]
   if (!site || places[place].service !== 'market' || !state.urban.assets[place].active
     || (!summarized && !atSite(person, place)) || person.age < 6) return 0
   const money = person.career.savings
   const remainingRoom = Math.max(0, 6.3 - pantryAmount(owner, state.time) - bagAmount(person, state.time))
   const basket = takeBatches(site.batches, Math.min(remainingRoom, amount, money / maxFoodPrice),
-    state.time, preferredFood(person), freshOnly ? freshReady : retailReady)
+    state.time, preferredFood(person), foodFilter(freshOnly, profile))
   const quantity = unitsOf(basket, state.time)
   if (quantity <= tiny) return 0
-  const basketValue = basket.reduce((sum, item) => sum + foodTypes[item.group].price * item.units, 0)
+  const basketValue = basketPrice(basket)
   const cost = householdPurchase(state, person, place, basketValue, '食材', quantity)
   const consignments = {}
   for (const item of basket) if (item.consignmentSource) {
     const due = consignments[item.consignmentSource] ??= { value: 0, units: 0 }
     due.units += item.units
-    due.value += item.units * foodTypes[item.group].price
+    due.value += item.units * batchPrice(item)
   }
   for (const [origin, due] of Object.entries(consignments)) settleConsignment(state, person, place, origin, 'food', cost * due.value / basketValue, due.units)
   storeBatches(person.provisions.bag, basket)
@@ -639,14 +790,15 @@ export function buyFood(state, person, place, summarized = false, amount = baske
   const check = inspect(state, 'retail', { place, item: 'food', units: quantity, person,
     reason: '按可售食材和保质时间结账', sources: basket.map(batch => batch.origin).filter(Boolean), batches: basket.map(batch => batch.lot).filter(Boolean) })
   accountFood(state, quantity)
-  person.provisions.lastPurchase = { place, quantity, cost, time: state.time, summarized, checkId: check.id, goods: foodBreakdown(basket, state.time) }
+  person.provisions.lastPurchase = { place, quantity, cost, time: state.time, summarized, checkId: check.id, goods: foodBreakdown(basket, state.time),
+    prepared: matchingStock(basket, state.time, sealedReady) }
   return quantity
 }
 
 export function putFoodAway(state, person, summarized = false, owner = person) {
   if (!summarized && !atSite(person, person.home)) return 0
   const bag = person.provisions.bag
-  purge(bag, state.time)
+  expireHouseholdBatches(state, person.home, bag, state.time)
   const delivered = unitsOf(bag, state.time)
   storeBatches(owner.provisions.pantry, bag)
   bag.length = 0
@@ -661,25 +813,35 @@ export function putWaterAway(person, owner) {
 }
 
 function cookPortion(state, place, portion, person, owner) {
-  drawUtility(state, 'power', place, 0.028 * portion)
-  const used = drawUtility(state, 'water', place, 0.035 * portion)
+  drawKitchenPower(state, place, mealPower * portion)
+  const used = drawUtility(state, 'water', place, mealWater * portion)
   if (place !== person.home) return
-  const missing = Math.max(0, 0.035 * portion - used)
+  const missing = reserveWaterForCooking(portion, used)
   const reserve = Math.min(missing, owner.provisions.homeWater)
+  const carried = Math.min(missing - reserve, person.provisions.water)
   owner.provisions.homeWater -= reserve
-  person.provisions.water = Math.max(0, person.provisions.water - (missing - reserve))
+  person.provisions.water -= carried
+  returnWater(state, place, reserve + carried)
 }
 
+export const schoolLunchUseBy = time => Math.floor(time / DAY) * DAY + 975
+
 export function packLunch(state, adult, child, owner) {
-  if (!atSite(adult, child.home) || packedAmount(child, state.time) > 0.04) return 0
-  const cooked = hasCookingSupply(availableUtility(state, 'power', child.home), availableUtility(state, 'water', child.home),
-    owner.provisions.homeWater + adult.provisions.water)
-  const box = takeBatches(owner.provisions.pantry, child.age < 6 ? 0.23 : 0.31, state.time, preferredFood(child), cooked ? retailReady : freshReady)
+  const useBy = schoolLunchUseBy(state.time)
+  if (!atSite(adult, child.home) || state.time >= useBy || packedAmount(child, state.time) > 0.04) return 0
+  const power = kitchenPower(state, child.home)
+  const water = availableUtility(state, 'water', child.home)
+  const stored = owner.provisions.homeWater + adult.provisions.water
+  const cooked = hasCookingSupply(power, water, stored)
+  const amount = child.age < 6 ? 0.23 : 0.31
+  const feasible = cooked ? Math.min(amount, cookingLimit(power, water, stored)) : amount
+  const box = takeBatches(owner.provisions.pantry, feasible, state.time, preferredFood(child), cooked ? retailReady : freshReady)
   const portion = unitsOf(box, state.time)
   if (portion <= tiny) return 0
-  if (cooked) cookPortion(state, child.home, portion, adult, owner)
-  const useBy = Math.floor(state.time / DAY) * DAY + 975
-  child.provisions.packedLunch = box.map(item => ({ ...item, expires: Math.min(item.expires, useBy) }))
+  if (cooked) cookPortion(state, child.home, portionsNeedingCooking(box, state.time), adult, owner)
+  const lunch = child.provisions.packedLunch ??= []
+  expireHouseholdBatches(state, child.home, lunch, state.time)
+  storeBatches(lunch, box.map(item => ({ ...item, expires: Math.min(item.expires, useBy) })))
   return portion
 }
 
@@ -688,6 +850,7 @@ function recordMeal(state, person, place, meal, portion, mealType, summarized) {
   const types = foodBreakdown(meal, state.time)
   const variety = groups.filter(id => types[id] >= Math.max(0.004, portion * 0.047))
   state.urban.food.meals += portion
+  state.urban.food.preparedMeals = (state.urban.food.preparedMeals ?? 0) + matchingStock(meal, state.time, sealedReady)
   state.urban.food[mealType] = (state.urban.food[mealType] ?? 0) + portion
   for (const id of variety) person.provisions.portions[id] += types[id]
   person.provisions.lastMeal = { place, time: state.time, goods: variety, amount: portion, mealType }
@@ -704,38 +867,41 @@ export function eatPackedLunch(state, person, place, amount) {
   return portion
 }
 
-export function mealContents(state, person, owner, place, amount, summarized = false, payer = person, freshOnly = false) {
+export function mealContents(state, person, owner, place, amount, summarized = false, payer = person, freshOnly = false, profile) {
   if (!summarized && !atSite(person, place)) return 0
   const now = state.time
   const home = place === person.home
   const site = state.urban.food.sites[place]
   if (!home && (!site || places[place].service !== 'meal' || !state.urban.assets[place].active)) return 0
-  const cooked = !freshOnly && hasCookingSupply(availableUtility(state, 'power', place), availableUtility(state, 'water', place),
-    home ? owner.provisions.homeWater + person.provisions.water : 0)
+  const power = kitchenPower(state, place)
+  const water = availableUtility(state, 'water', place)
+  const stored = home ? owner.provisions.homeWater + person.provisions.water : 0
+  const cooked = !freshOnly && hasCookingSupply(power, water, stored)
   if (!home && !cooked) return 0
   const pantry = home ? owner.provisions.pantry : site.batches
   const affordable = home ? amount : Math.min(amount, payer.career.savings / 0.11)
-  const meal = takeBatches(pantry, affordable, now, preferredFood(person), cooked ? retailReady : freshReady)
+  const feasible = cooked ? Math.min(affordable, cookingLimit(power, water, stored)) : affordable
+  const meal = takeBatches(pantry, feasible, now, preferredFood(person), foodFilter(!cooked, profile))
   const portion = unitsOf(meal, now)
   if (portion <= tiny) return 0
-  if (cooked) cookPortion(state, place, portion, person, owner)
+  const heated = cooked ? portionsNeedingCooking(meal, now) : 0
+  if (heated > tiny) cookPortion(state, place, heated, person, owner)
   if (!home) {
     const cost = householdPurchase(state, payer, place, portion * 0.11, '餐费', portion)
     site.sales += cost
     site.used += portion
     accountFood(state, portion)
   }
-  const mealType = home ? cooked ? 'homeCooked' : 'homeFresh' : 'dineOut'
+  const mealType = home ? heated > tiny ? 'homeCooked' : 'homeFresh' : 'dineOut'
   recordMeal(state, person, place, meal, portion, mealType, summarized)
   return portion
 }
 
 export function collectWater(state, person, place, summarized = false) {
   if (!waterPoints.includes(place) || !state.urban.assets[place].active || (!summarized && !atSite(person, place))) return 0
-  const amount = drawUtility(state, 'water', place, Math.max(0, 1.25 - person.provisions.water))
-  if (amount <= tiny) return 0
+  const amount = transferWater(state, place, Math.max(0, 1.25 - person.provisions.water))
+  if (amount <= 0) return 0
   person.provisions.water += amount
-  person.provisions.thirst = Math.max(0, person.provisions.thirst - amount * 23)
   person.provisions.lastWater = { place, amount, time: state.time }
   setMood(person, 3, -7, `从${places[place].name}取到了饮用水`)
   return amount
@@ -754,12 +920,13 @@ export function maintainHydration(state, person, minutes, owner = person, place 
     person.provisions.water -= carried
     owner.provisions.homeWater -= stored
     const use = carried + stored
+    returnWater(state, place, use, !place)
     person.provisions.thirst = Math.max(0, person.provisions.thirst - use * 235)
   }
   if (person.provisions.thirst > 75) person.needs.health = Math.max(0, person.needs.health - minutes * 0.004)
 }
 
-export function closeDietDay(person, time) {
+export function closeDietDay(person, time, state) {
   const { provisions } = person
   const intake = { staple: 0, vegetable: 0, fruit: 0, protein: 0, dairy: 0 }
   for (const group of groups) intake[foodTypes[group].nutrition] += provisions.portions[group] ?? 0
@@ -772,25 +939,38 @@ export function closeDietDay(person, time) {
     if (provisions.dietScore < 0.48) setMood(person, -1.4, 1.7, '最近吃到的食物种类偏少')
   }
   for (const id of groups) provisions.portions[id] *= 0.63
-  purge(provisions.pantry, time)
-  purge(provisions.bag, time)
-  if (provisions.packedLunch) purge(provisions.packedLunch, time)
+  const at = carriedAt(state, person)
+  expireHouseholdBatches(state, person.home, provisions.pantry, time)
+  expireHouseholdBatches(state, at, provisions.bag, time)
+  if (provisions.packedLunch) expireHouseholdBatches(state, at, provisions.packedLunch, time)
 }
 
 export function foodDemand(state) {
   return state.residents.reduce((total, person) => total + (person.age < 6 ? 0.54 : person.age < 12 ? 0.72 : 0.96), 0)
 }
 
+function foodCounters({ food, economy }) {
+  return { harvest: economy.produced.food, meals: food.meals, spoilage: food.spoilage, delivered: food.delivered,
+    householdSpoilage: food.householdSpoilage, householdDiscarded: food.householdDiscarded,
+    homeCooked: food.homeCooked, homeFresh: food.homeFresh, packedLunch: food.packedLunch ?? 0, dineOut: food.dineOut,
+    marketBaskets: food.marketBaskets, prepared: food.prepared ?? 0, preparedMeals: food.preparedMeals ?? 0 }
+}
+
+// A partial live day isn't a second daily fulfillment sample. Keep its cumulative totals.
+export function startFoodDay(state) {
+  state.urban.food.day = foodCounters(state.urban)
+}
+
 export function closeFoodDay(state) {
-  const { food, economy } = state.urban
-  const totals = { harvest: economy.produced.food, meals: food.meals, spoilage: food.spoilage, delivered: food.delivered,
-    homeCooked: food.homeCooked, homeFresh: food.homeFresh, packedLunch: food.packedLunch ?? 0, dineOut: food.dineOut, marketBaskets: food.marketBaskets }
+  const { food } = state.urban
+  const totals = foodCounters(state.urban)
   food.lastDay = Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value - (food.day?.[key] ?? 0)]))
   food.lastDay.time = state.time
   const demand = foodDemand(state)
   const fulfillment = demand > 0 ? Math.min(1, food.lastDay.meals / demand) : 1
   if (food.day) food.recentFulfillment = (food.recentFulfillment ?? 1) * 0.88 + fulfillment * 0.12
   food.shortageDays = food.day && fulfillment < 0.84 ? (food.shortageDays ?? 0) + 1 : 0
+  if (food.shortageDays >= 2 || (food.recentFulfillment ?? 1) < 0.91) food.recoveryUntil = state.time + DAY * 90
   food.day = totals
 }
 

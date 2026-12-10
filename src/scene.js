@@ -2,14 +2,15 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { districts, parkingBays, parkingSize, parkTrails, places, quay, riverConnections, riverEast as shoreEast, riverWest as shoreWest,
-  roadSegments, stops, townScale, worldBounds } from './world-data.js'
+import { cityPoint, districtAreas, districtAt, districtBorders, districts, openLand, parkingBays, parkingSize, parkTrails, places, quay, riverBridges,
+  riverConnections, riverEast as shoreEast, riverWest as shoreWest, roadSegments, stops, townScale, worldBounds } from './world-data.js'
 import { availableUtility, utilityLines } from './utility-network.js'
 import { sewerRoutes } from './urban-utilities.js'
 
 const TAU = Math.PI * 2
 const ROAD = 0x757f8c
 const PAVING = 0xe6ddc9
+const closeUpSpan = 8
 
 function rand(seed) {
   let next = seed
@@ -41,7 +42,7 @@ export function interpolatePose(entity, fraction, result = {}) {
 
 export function createScene(container, callbacks = {}) {
   const scene = new THREE.Scene()
-  const camera = new THREE.OrthographicCamera(-180, 180, 130, -130, 0.2, 900)
+  const camera = new THREE.OrthographicCamera(-180, 180, 130, -130, 0.2, 8000)
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' })
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, globalThis.innerWidth < 720 ? 1.13 : 1.3))
   renderer.setClearColor(0xdceef8, 0)
@@ -57,7 +58,7 @@ export function createScene(container, callbacks = {}) {
   canvas.style.display = 'block'
   canvas.style.width = '100%'
   canvas.style.height = '100%'
-  canvas.setAttribute('aria-label', '可以旋转、平移和缩放的小镇 3D 地图')
+  canvas.setAttribute('aria-label', '可以旋转、平移和缩放的松风市 3D 地图')
   container.prepend(canvas)
 
   const controls = new OrbitControls(camera, canvas)
@@ -67,25 +68,35 @@ export function createScene(container, callbacks = {}) {
   controls.panSpeed = 0.72
   controls.zoomSpeed = 0.82
   controls.minZoom = 0.68
-  controls.maxZoom = 7
+  controls.zoomToCursor = true
+  controls.screenSpacePanning = false
   controls.minPolarAngle = 0.13
   controls.maxPolarAngle = 1.22
 
-  const defaultTarget = point(36, -5, 24)
-  const defaultCamera = point(194, 271, 271)
+  const defaultTarget = point((worldBounds.minX + worldBounds.maxX) / 2, -5, (worldBounds.minZ + worldBounds.maxZ) / 2)
+  const defaultCamera = defaultTarget.clone().add(point(895, 1545, 1370))
   controls.target.copy(defaultTarget)
   camera.position.copy(defaultCamera)
   controls.update()
+  const mapRotation = camera.quaternion.clone().invert()
+  let viewWidth = 1, viewHeight = 1
+  function projectedExtent(width, length) {
+    const across = point(width / 2, 0, length / 2).applyQuaternion(mapRotation)
+    const diagonal = point(width / 2, 0, -length / 2).applyQuaternion(mapRotation)
+    return { width: 2 * Math.max(Math.abs(across.x), Math.abs(diagonal.x)),
+      height: 2 * Math.max(Math.abs(across.y), Math.abs(diagonal.y)) }
+  }
+  const overview = projectedExtent(worldBounds.maxX - worldBounds.minX, worldBounds.maxZ - worldBounds.minZ)
 
   const hemisphere = new THREE.HemisphereLight(0xf0f8ff, 0x9c9d74, 2.12)
   const sun = new THREE.DirectionalLight(0xfff0d9, 2.56)
   sun.position.set(-75, 112, 52)
   sun.castShadow = true
-  sun.shadow.camera.left = -209
-  sun.shadow.camera.right = 236
-  sun.shadow.camera.top = 229
-  sun.shadow.camera.bottom = -224
-  sun.shadow.camera.far = 630
+  sun.shadow.camera.left = -1800
+  sun.shadow.camera.right = 1800
+  sun.shadow.camera.top = 1670
+  sun.shadow.camera.bottom = -1670
+  sun.shadow.camera.far = 6000
   sun.shadow.mapSize.set(2048, 2048)
   sun.shadow.normalBias = 0.12
   sun.shadow.bias = -0.00016
@@ -96,7 +107,7 @@ export function createScene(container, callbacks = {}) {
   scene.add(hemisphere, sun, sun.target, fill)
 
   const layers = Object.fromEntries([
-    'ground', 'water', 'roads', 'buildings', 'plants', 'residents', 'traffic', 'focus', 'alerts', 'water-network', 'power-network', 'sewer-network',
+    'ground', 'water', 'roads', 'buildings', 'plants', 'residents', 'traffic', 'focus', 'alerts', 'land-use', 'water-network', 'power-network', 'sewer-network',
   ].map(key => {
     const group = new THREE.Group()
     group.name = key
@@ -105,6 +116,13 @@ export function createScene(container, callbacks = {}) {
   }))
   const geometries = new Map()
   const materials = new Map()
+  const districtPaints = new Map()
+  const districtLines = []
+  const reservedPlots = new Map()
+  const boundsOf = outline => ({ left: Math.min(...outline.map(p => p.x)), right: Math.max(...outline.map(p => p.x)),
+    top: Math.min(...outline.map(p => p.z)), bottom: Math.max(...outline.map(p => p.z)) })
+  const openGround = openLand.map(area => ({ ...area, ...boundsOf(area.outline) }))
+  const includesPoint = (area, x, z) => x >= area.left && x <= area.right && z >= area.top && z <= area.bottom
   const groundPaint = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.83 })
   const residentMaterials = []
   const paint = rand(7467219)
@@ -218,7 +236,8 @@ export function createScene(container, callbacks = {}) {
     const north = worldBounds.minZ
     const west = worldBounds.minX
     const shoreline = []
-    for (let z = north; z < south; z += 2.5) shoreline.push([shoreWest(z), z])
+    const shoreStep = 5
+    for (let z = north; z < south; z += shoreStep) shoreline.push([shoreWest(z), z])
     shoreline.push([shoreWest(south), south])
     const terrain = [
       [west, north + 5], [west + 1.5, north + 1.7], [west + 5.2, north], ...shoreline,
@@ -235,9 +254,9 @@ export function createScene(container, callbacks = {}) {
       [far - 1, -91], [far - 1, north + 4], [far - 8, north]])
     shapeMesh(parent, eastTerrain, 0x9eae8c, -1.14, 0.91)
     shapeMesh(parent, eastTerrain, 0xbdc99d, 0.015)
-    for (let z = north + 2.5; z < south; z += 2.5) {
-      beam(parent, point(shoreWest(z-2.5) - 0.16, -0.036, z-2.5), point(shoreWest(z)-0.14, -0.036, z), 0.32, 0xe1cd9b, { shadow: false })
-      beam(parent, point(shoreEast(z-2.5) + 0.15, -0.1, z-2.5), point(shoreEast(z)+0.15, -0.1, z), 0.27, 0xd9cb99, { shadow: false })
+    for (let z = north + shoreStep; z < south; z += shoreStep) {
+      beam(parent, point(shoreWest(z-shoreStep) - 0.16, -0.036, z-shoreStep), point(shoreWest(z)-0.14, -0.036, z), 0.32, 0xe1cd9b, { shadow: false })
+      beam(parent, point(shoreEast(z-shoreStep) + 0.15, -0.1, z-shoreStep), point(shoreEast(z)+0.15, -0.1, z), 0.27, 0xd9cb99, { shadow: false })
     }
     const ripple = new THREE.MeshBasicMaterial({ color: 0xd8f7ed, transparent: true, opacity: 0.67, depthWrite: false })
     for (let i = 0; i < 92; i += 1) {
@@ -246,7 +265,7 @@ export function createScene(container, callbacks = {}) {
       const node = ellipsoid(layers.water, 0.9 + paint() * 2.15, 0.017, 0.10 + paint() * 0.17, x, -0.085, z, ripple, { shadow: false, receive: false })
       movingWater.push({ node, x, z, width: node.scale.x, phase: paint() * TAU })
     }
-    for (const z of [-77, 87]) {
+    for (const z of riverBridges) {
       const westBank = shoreWest(z) - 2
       const span = shoreEast(z) + 2 - westBank
       box(parent, span, 0.52, 8.05, westBank + span / 2, -0.17, z, 0xb5ada1, 0.05)
@@ -301,6 +320,107 @@ export function createScene(container, callbacks = {}) {
     for (const [i, color] of [0xcf795b, 0xe9bd6a, 0x75a79d, 0xae7678].entries()) {
       box(harborVessel, 1.84, 1.22, 3.28, (i % 2 ? 1 : -1) * 0.96, 1.78, -1.31 - Math.floor(i / 2) * 3.5, color, 0.08)
     }
+    const colors = { woodland: 0x81a170, quarry: 0xc6b396, park: 0xa1c68c, reserved: 0xcbd7a3,
+      grain: 0xc6aa70, vegetable: 0xa49868, fruit: 0x9eae73, dairy: 0x9cba71, pork: 0xbfb486, poultry: 0xc4bf84 }
+    for (const area of openGround) {
+      const layer = area.use === 'reserved' ? layers['land-use'] : parent
+      const polygon = area.outline.map(({ x, z }) => [x, z]);
+      const terrain = shapeMesh(layer, polygon, colors[area.use], 0.025)
+      if (area.use === 'reserved') reservedPlots.set(area.site, terrain)
+      if (places[area.site].agriculture) farmLand(parent, area)
+      if (area.site === 'estuary_city_park') {
+        const x = (area.left + area.right) / 2, z = (area.top + area.bottom) / 2
+        shapeMesh(parent, [[x-156,z-67],[x-91,z-104],[x+19,z-77],[x+110,z-109],[x+165,z-33],
+          [x+95,z+44],[x+10,z+52],[x-68,z+27],[x-139,z+49]], 0x80bab3, 0.044)
+      }
+      if (area.use !== 'quarry') continue
+      const centerX = (area.left + area.right) / 2
+      const centerZ = (area.top + area.bottom) / 2
+      for (const [scale, tint] of [[0.82, 0xb7a489], [0.63, 0xaa977c], [0.44, 0x9e896d]]) {
+        const face = polygon.map(([x, z]) => [centerX + (x - centerX) * scale, centerZ + (z - centerZ) * scale]);
+        shapeMesh(parent, face, tint, 0.034 + (1 - scale) * 0.025)
+      }
+      for (let rock = 0; rock < 26; rock++) {
+        const x = centerX + (paint() - 0.5) * (area.right - area.left) * 0.85
+        const z = centerZ + (paint() - 0.5) * (area.bottom - area.top) * 0.85
+        ellipsoid(parent, 1.2 + paint() * 2.8, 0.35 + paint() * 0.8, 1.1 + paint() * 2, x, 0.22, z, paint() < 0.5 ? 0xb5a391 : 0x958b7c)
+      }
+    }
+  }
+
+  function farmLand(parent, area) {
+    const { left, right, top, bottom, use } = area
+    const animal = ['dairy', 'pork', 'poultry'].includes(use)
+    const tones = use === 'grain' ? [0xd0b566, 0xb99861, 0xd8c27d] : use === 'vegetable'
+      ? [0x7a9a55, 0xabc47a, 0x638d57] : [0x94ae70, 0x9dbe80, 0x8ca66a]
+    const rows = animal ? 4 : 6
+    const section = (bottom - top) / rows
+    const plain = { shadow: false }
+    for (let row = 0; row < rows; row++) {
+      const z = top + (row + 0.5) * section
+      const color = tones[row % tones.length]
+      box(parent, right - left - 12, 0.034, section - 8, (left + right) / 2, 0.06, z, color, 0, plain)
+      if (!animal && use !== 'fruit') {
+        for (let x = left + 11; x < right - 9; x += 7.8) {
+          box(parent, 2.85, 0.085, section - 13, x, 0.091, z, vary(color, row % 2 ? -0.105 : 0.065), 0, plain)
+        }
+      }
+      if (animal) {
+        box(parent, right - left, 0.65, 0.52, (left + right) / 2, 0.47, z - section / 2 + 2, 0x917c59, 0, plain)
+        for (let x = left + 8; x < right - 8; x += 13) box(parent, 0.28, 1.1, 0.28, x, 0.58, z - section / 2 + 2, 0xd5c49f, 0, plain)
+        for (let i = 0; i < 9; i++) {
+          const px = left + 14 + paint() * (right - left - 28)
+          const pz = z + (paint() - 0.5) * (section - 24)
+          const size = use === 'dairy' ? 1 : use === 'pork' ? 0.67 : 0.32
+          const stock = use === 'dairy' ? 0xe4d9c4 : use === 'pork' ? 0xd29986 : 0xece2cb
+          const figure = group(parent, px, 0.07, pz, paint() * TAU)
+          figure.scale.setScalar(size)
+          box(figure, 1.1, 0.94, 2.12, 0, 1.02, 0, stock, 0)
+          box(figure, 0.63, 0.62, 0.57, 0, 1.18, 1.16, use === 'dairy' ? 0x776454 : stock, 0)
+          for (const x of [-0.34, 0.34]) for (const dz of [-0.67, 0.67]) box(figure, 0.19, 0.62, 0.19, x, 0.38, dz, 0x766452, 0)
+        }
+      }
+    }
+    if (use === 'fruit') {
+      const crown = geometry('farm-crown', () => new THREE.IcosahedronGeometry(1.25, 0))
+      for (let x = left + 10; x < right - 7; x += 13) for (let z = top + 11; z < bottom - 9; z += 16) {
+        if ((z - top) % section < 8) continue
+        box(parent, 0.24, 1.85, 0.24, x, 0.96, z, 0x8d7457)
+        const canopy = mesh(parent, crown, Math.floor((z - top) / section) % 2 ? 0x759846 : 0x86a254, x, 2.2, z)
+        canopy.scale.set(1.6, 1.18, 1.46)
+      }
+    }
+    for (const x of [left + 1.5, right - 1.5]) {
+      box(parent, 2.4, 0.042, bottom - top, x, 0.052, (top + bottom) / 2, 0xd2c2a1, 0, plain)
+      if (animal) box(parent, 0.3, 0.62, bottom - top, x, 0.49, (top + bottom) / 2, 0xa38661, 0, plain)
+    }
+  }
+
+  function buildLandUse() {
+    const layer = layers['land-use']
+    for (const { id, outline } of districtAreas) {
+      if (!districtPaints.has(id)) districtPaints.set(id, new THREE.MeshBasicMaterial({ color: districts[id].color,
+        transparent: true, opacity: 0.105, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }))
+      const fill = shapeMesh(layer, outline.map(({ x, z }) => [x, z]), districtPaints.get(id), 0.111)
+      fill.renderOrder = 1
+    }
+    const border = new THREE.LineDashedMaterial({ color: 0xfff9e8, dashSize: 3.5, gapSize: 2.4,
+      transparent: true, opacity: 0.78, depthWrite: false })
+    const highlight = new THREE.LineDashedMaterial({ color: 0x155747, dashSize: 3.5, gapSize: 1.7,
+      transparent: true, opacity: 0.94, depthWrite: false })
+    for (const { ids, points } of districtBorders) {
+      const geometry = new THREE.BufferGeometry().setFromPoints(points.map(({ x, z }) => point(x, 0.224, z)))
+      const line = new THREE.Line(geometry, border)
+      line.computeLineDistances()
+      line.renderOrder = 2
+      layer.add(line)
+      districtLines.push({ ids, line, border, highlight })
+    }
+  }
+
+  function selectDistrict(id) {
+    for (const [district, material] of districtPaints) material.opacity = id ? (district === id ? 0.23 : 0.061) : 0.105
+    for (const { ids, line, border, highlight } of districtLines) line.material = ids.includes(id) ? highlight : border
   }
 
   function buildRoads(parent) {
@@ -1072,9 +1192,11 @@ export function createScene(container, callbacks = {}) {
   function decorateGround(parent) {
     const kinds = [0, 0, 3, 0, 1, 4, 3, 2, 1, 0]
     const allPlaces = Object.values(places)
+    const bareAreas = openGround.filter(area => area.use === 'quarry' || area.use === 'reserved' || places[area.site].agriculture)
     let planted = 0
     function clear(x, z, margin) {
-      if (x > shoreWest(z) - 1.8) return false
+      if (x > shoreWest(z) - 1.8 && x < shoreEast(z) + 1.8) return false
+      if (bareAreas.some(area => includesPoint(area, x, z))) return false
       if (allPlaces.some(place => {
         const cx = x-place.x
         const cz = z-place.z
@@ -1087,14 +1209,14 @@ export function createScene(container, callbacks = {}) {
         return z > from.z - 1.1 && z < to.z + 1.1 && Math.abs(x-from.x) < width/2 + 1.36
       })
     }
-    for (let x = worldBounds.minX + 4; x < 111; x += 7.8) {
-      for (let z = worldBounds.minZ + 6; z < worldBounds.maxZ - 5; z += 8.0) {
-        const px = x + (paint() - 0.5) * 3.1
-        const pz = z + (paint() - 0.5) * 3.4
-        const chances = (px < -42 || px > 43 || pz < -36 || pz > 44) ? 0.59 : 0.23
-        if (paint() > chances || px > shoreWest(pz) - 1.6 || !clear(px, pz, 1.67)) continue
+    for (let x = worldBounds.minX + 11; x < worldBounds.maxX - 12; x += 28) {
+      for (let z = worldBounds.minZ + 9; z < worldBounds.maxZ - 7; z += 29) {
+        const px = x + (paint() - 0.5) * 23
+        const pz = z + (paint() - 0.5) * 24
+        const district = districtAt(px, pz)
+        if (paint() > (district === 'greenbelt' ? 0.62 : 0.21) || !clear(px, pz, 2.2)) continue
         const kind = kinds[planted % kinds.length]
-        const size = 0.67 + paint()*0.53
+        const size = 0.86 + paint()*1.02
         tree(parent, px, pz, size, kind)
         planted += 1
         if (paint() < 0.38) {
@@ -1106,13 +1228,22 @@ export function createScene(container, callbacks = {}) {
         }
       }
     }
-    for (let z = worldBounds.minZ + 7; z < worldBounds.maxZ - 5; z += 7.35) {
+    for (const area of openGround.filter(area => ['woodland', 'park'].includes(area.use))) {
+      const spacing = area.hectares > 1 ? 16 : 7.5
+      for (let x = area.left + 3; x < area.right - 2; x += spacing) for (let z = area.top + 3; z < area.bottom - 2; z += spacing) {
+        const px = x + paint() * 6, pz = z + paint() * 6
+        if (!includesPoint(area, px, pz) || !clear(px, pz, 1.7)) continue
+        if (area.site === 'estuary_city_park' && Math.abs(px - (area.left + area.right) / 2) < 169
+          && Math.abs(pz - (area.top + area.bottom) / 2 + 23) < 82) continue
+        if (paint() < 0.74) tree(parent, px, pz, 0.9 + paint() * 0.94, kinds[planted++ % kinds.length])
+      }
+    }
+    for (let z = worldBounds.minZ + 7; z < worldBounds.maxZ - 5; z += 19) {
       const x = shoreEast(z) + 2.4 + paint()*1.5
       if (clear(x, z, 1.8)) tree(parent, x, z, 0.61 + paint()*0.56, kinds[planted++ % kinds.length])
     }
     for (let i = 0; i < 270; i += 1) {
-      const west = worldBounds.minX + 3
-      const x = west + paint() * (111 - west)
+      const x = -180 + paint() * 283
       const z = -105 + paint() * 215
       if (!clear(x, z, 1.0)) continue
       const type = paint()
@@ -1159,6 +1290,30 @@ export function createScene(container, callbacks = {}) {
       box(parent, 1.4, 0.29, 0.68, x, 0.17, d / 2 + 0.56, 0xbc9b7a, 0.09)
       ellipsoid(parent, 1.26, 0.72, 0.62, x, 0.52, d / 2 + 0.57, 0x8bb275)
     }
+  }
+
+  function cityBuilding(parent, place) {
+    const { width, depth, floors, color, trim } = place
+    const height = floors * 2.75
+    const w = width * 0.85, d = depth * 0.86
+    const offices = place.type === 'office'
+    const glass = offices ? 0x85a6ad : 0x8baaa4
+    box(parent, width, 0.19, depth, 0, 0.09, 0, 0xd5d1bb)
+    box(parent, w, height, d, 0, height / 2, 0, color)
+    box(parent, w + 0.6, 0.63, d + 0.6, 0, height + 0.26, 0, trim)
+    box(parent, w * 0.38, 1.24, d * 0.36, -w * 0.14, height + 0.82, -d * 0.11, vary(color, -0.08))
+    for (let floor = 0; floor < floors; floor++) {
+      const y = 1.72 + floor * 2.75
+      for (const sign of [-1, 1]) {
+        box(parent, w * 0.82, offices ? 1.7 : 1.2, 0.12, 0, y, sign * (d / 2 + 0.03), glass, 0, { shadow: false })
+        box(parent, 0.12, 1.2, d * 0.78, sign * (w / 2 + 0.03), y, 0, glass, 0, { shadow: false })
+      }
+    }
+    for (const x of [-w * 0.23, 0, w * 0.23]) for (const sign of [-1, 1]) {
+      box(parent, 0.42, height, 0.17, x, height / 2, sign * (d / 2 + 0.082), color, 0, { shadow: false })
+    }
+    door(parent, 0, d / 2 + 0.2, 1.85, 2.35, trim)
+    awning(parent, 3.0, d / 2 + 0.2, 2.54, trim)
   }
 
   function woodland(parent, place) {
@@ -1231,6 +1386,10 @@ export function createScene(container, callbacks = {}) {
   }
 
   function serviceBuilding(node, place) {
+    if (place.floors) {
+      cityBuilding(node, place)
+      return
+    }
     if (place.production && place.production !== 'materials') {
       productionLot(node, place)
       return
@@ -1445,7 +1604,7 @@ export function createScene(container, callbacks = {}) {
       box(upgrade, 1.21, 0.11, 0.26, width * 0.46, 3.03, depth / 2 + 0.61, 0xe0c7a0, 0.035)
       upgradeModels.set(place.id, upgrade)
       const open = ['garden', 'plaza', 'park'].includes(type)
-      const tall = place.apartments ? 8.2 : 4.6
+      const tall = place.floors ? place.floors * 2.75 + 0.6 : place.apartments ? 8.2 : 4.6
       const pick = new THREE.Mesh(new THREE.BoxGeometry(width, open ? 0.3 : tall, depth), new THREE.MeshBasicMaterial({ visible: false }))
       pick.position.set(x, open ? 0.16 : tall / 2, z)
       pick.rotation.y = heading
@@ -1576,6 +1735,7 @@ export function createScene(container, callbacks = {}) {
   mergeStatic(layers.roads, buildRoads)
   mergeStatic(layers.buildings, buildPlaces)
   mergeStatic(layers.plants, decorateGround)
+  buildLandUse()
 
   const parkPlace = places.park
   const parkExtension = group(layers.buildings, parkPlace.x, 0.045, parkPlace.z, parkPlace.heading)
@@ -2006,16 +2166,24 @@ export function createScene(container, callbacks = {}) {
   let shadowPeriod = -1
   let civicStamp = ''
 
+  function interruptFocus() {
+    cameraGoal = null
+  }
+  controls.addEventListener('start', interruptFocus)
+
   function resize() {
     const width = Math.max(1, container.clientWidth)
     const height = Math.max(1, container.clientHeight)
     const aspect = width / height
-    const frameHeight = Math.max(322, 530 / aspect)
-    const frameWidth = frameHeight * aspect
-    camera.left = -frameWidth/2
-    camera.right = frameWidth/2
-    camera.top = frameHeight/2
-    camera.bottom = -frameHeight/2
+    viewHeight = Math.max(overview.height * 1.2, overview.width * 1.065 / aspect)
+    viewWidth = viewHeight * aspect
+    controls.maxZoom = Math.max(1, Math.min(viewWidth, viewHeight) / closeUpSpan)
+    camera.zoom = Math.min(camera.zoom, controls.maxZoom)
+    if (cameraGoal) cameraGoal.zoom = Math.min(cameraGoal.zoom, controls.maxZoom)
+    camera.left = -viewWidth / 2
+    camera.right = viewWidth / 2
+    camera.top = viewHeight / 2
+    camera.bottom = -viewHeight / 2
     camera.updateProjectionMatrix()
     renderer.setSize(width, height, false)
   }
@@ -2040,13 +2208,19 @@ export function createScene(container, callbacks = {}) {
       const hits = raycaster.intersectObjects(placePicks, false)
       if (hits.length) return { type: 'place', id: hits[0].object.userData.placeId }
     }
+    const ground = raycaster.ray.intersectPlane(new THREE.Plane(point(0, 1, 0), -0.06), projected)
+    const farm = ground && openGround.find(area => places[area.site].agriculture && includesPoint(area, ground.x, ground.z))
+    if (farm) return { type: 'place', id: farm.site }
     return null
   }
 
   function pointerDown(event) {
+    if (event.pointerType === 'touch' && !event.isPrimary) {
+      pickStart = null
+      return
+    }
     if (event.button !== 0 && event.pointerType !== 'touch') return
     pickStart = { x: event.clientX, y: event.clientY, id: event.pointerId }
-    cameraGoal = null
   }
 
   function pointerUp(event) {
@@ -2106,7 +2280,7 @@ export function createScene(container, callbacks = {}) {
 
   function zoomBy(factor) {
     if (!Number.isFinite(factor) || factor <= 0) return
-    cameraGoal = null
+    interruptFocus()
     camera.zoom = THREE.MathUtils.clamp(camera.zoom * factor, controls.minZoom, controls.maxZoom)
     camera.updateProjectionMatrix()
   }
@@ -2125,26 +2299,40 @@ export function createScene(container, callbacks = {}) {
     cameraGoal = { target: defaultTarget.clone(), position: defaultCamera.clone(), zoom: 1 }
   }
 
-  function focusPoint(x, z, zoom = 1.55) {
+  function focusPoint(x, z, zoom = 1.55, fit = false) {
     const target = point(x, 0.8, z)
     const position = camera.position.clone().sub(controls.target).add(target)
-    cameraGoal = { target, position, zoom: Math.max(camera.zoom, zoom) }
+    const framing = fit ? zoom : Math.max(camera.zoom, zoom)
+    cameraGoal = { target, position, zoom: THREE.MathUtils.clamp(framing, controls.minZoom, controls.maxZoom) }
   }
 
   function focusResident(id) {
     if (!id) return
     const resident = latestState?.residents?.find(person => person.id === id)
-    if (resident) focusPoint(resident.x, resident.z, 3.15)
+    if (resident) focusPoint(resident.x, resident.z, viewWidth / 215)
   }
 
   function focusPlace(id) {
     const place = places[id]
-    if (place) focusPoint(place.x, place.z, 2.25)
+    const farm = openGround.find(area => area.site === id && place?.agriculture)
+    if (farm) {
+      const fit = projectedExtent(farm.right - farm.left, farm.bottom - farm.top)
+      focusPoint((farm.left + farm.right) / 2, (farm.top + farm.bottom) / 2,
+        Math.min(viewWidth / (fit.width * 1.28), viewHeight / (fit.height * 1.40)), true)
+    } else if (place) focusPoint(place.x, place.z, viewWidth / 280)
   }
 
   function focusDistrict(id) {
     const district = districts[id]
-    if (district) focusPoint(district.x, district.z, 2.05)
+    if (district) {
+      selectDistrict(id)
+      const extent = boundsOf(districtAreas.filter(area => area.id === id).flatMap(area => area.outline))
+      const tracts = openGround.filter(area => places[area.site].district === id && places[area.site].agriculture)
+      const frame = tracts.length ? boundsOf(tracts.flatMap(area => area.outline)) : extent
+      const fit = projectedExtent(frame.right - frame.left, frame.bottom - frame.top)
+      const zoom = Math.max(1.18, Math.min(viewWidth / (fit.width * 1.18), viewHeight / (fit.height * 1.24)))
+      focusPoint(district.x, district.z, zoom, true)
+    }
   }
 
   function setFollow(id) {
@@ -2186,7 +2374,7 @@ export function createScene(container, callbacks = {}) {
     sun.intensity = (0.65 + 1.90*daylight) * (1 - overcast * 0.63)
     hemisphere.intensity = 0.78 + daylight*1.23
     fill.intensity = 0.36 + daylight*0.06
-    sun.position.set(-74 + (hour-9)*5.2, 47 + 71*Math.max(altitude, 0.28), 57)
+    sun.position.set(-1110 + (hour-9)*78, 705 + 1065*Math.max(altitude, 0.28), 855)
     const bucket = Math.floor(minute / 24)
     if (bucket !== shadowPeriod) {
       shadowPeriod = bucket
@@ -2276,8 +2464,11 @@ export function createScene(container, callbacks = {}) {
     const stamp = `${Math.floor(state.time / 6)}:${urban.revision}:${urban.nextId}:${urban.incidents.length}:${urban.network.revision}`
     if (stamp === civicStamp) return
     civicStamp = stamp
+    for (const [id, plot] of reservedPlots) plot.visible = !urban.assets[id].active
     for (const [id, { color, mesh }] of networkObjects) {
-      const tone = wireColors[urban.network.lines[id].fault ? 'fault' : color]
+      const line = urban.network.lines[id]
+      mesh.visible = Boolean(line)
+      const tone = wireColors[line?.fault ? 'fault' : color]
       if (mesh.material !== tone) mesh.material = tone
     }
     const work = new Map(urban.projects.filter(item => item.status === 'building').map(item => [item.place, item]))
@@ -2285,7 +2476,7 @@ export function createScene(container, callbacks = {}) {
       const visible = urban.assets[id].active
       if (node.visible !== visible) renderer.shadowMap.needsUpdate = true
       node.visible = visible
-      parcel.visible = !node.visible
+      parcel.visible = !node.visible && (!places[id].surveyCandidate || work.has(id) || urban.planning.proposals.some(plan => plan.place === id && plan.survey))
       staging.visible = work.get(id)?.work.startedAt != null
       if (staging.visible) staging.scale.y = 0.35 + work.get(id).progress * 0.65
     }
@@ -2330,7 +2521,9 @@ export function createScene(container, callbacks = {}) {
     const time = state?.time ?? 505
     const motion = !state?.paused
     const step = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.1) : 0.016
-    lastFrame = Number.isFinite(elapsed) ? elapsed : (lastFrame + step)
+    const frameTime = Number.isFinite(elapsed) ? elapsed : lastFrame + step
+    const cameraElapsed = Math.max(step, frameTime - lastFrame)
+    lastFrame = frameTime
     if (state?.selectedId !== undefined) selected = state.selectedId
     lighting(time, state?.urban?.weather, state)
     updateCivicScene(state)
@@ -2446,12 +2639,17 @@ export function createScene(container, callbacks = {}) {
       }
     }
     if (cameraGoal) {
-      const amount = 1-Math.exp(-step*8)
+      const amount = 1 - Math.exp(-cameraElapsed * 8)
       camera.position.lerp(cameraGoal.position, amount)
       controls.target.lerp(cameraGoal.target, amount)
-      camera.zoom = THREE.MathUtils.lerp(camera.zoom, cameraGoal.zoom, amount)
+      camera.zoom *= Math.pow(cameraGoal.zoom / camera.zoom, amount)
+      if (camera.position.distanceToSquared(cameraGoal.position) < 0.001 && Math.abs(camera.zoom - cameraGoal.zoom) < 0.002) {
+        camera.position.copy(cameraGoal.position)
+        controls.target.copy(cameraGoal.target)
+        camera.zoom = cameraGoal.zoom
+        cameraGoal = null
+      }
       camera.updateProjectionMatrix()
-      if (camera.position.distanceToSquared(cameraGoal.position) < 0.001 && Math.abs(camera.zoom - cameraGoal.zoom) < 0.002) cameraGoal = null
     }
     controls.update()
     for (const { node, x, z, width, phase } of movingWater) {
@@ -2465,6 +2663,7 @@ export function createScene(container, callbacks = {}) {
 
   function dispose() {
     observer.disconnect()
+    controls.removeEventListener('start', interruptFocus)
     controls.dispose()
     canvas.removeEventListener('pointerdown', pointerDown)
     canvas.removeEventListener('pointerup', pointerUp)
@@ -2473,8 +2672,12 @@ export function createScene(container, callbacks = {}) {
     canvas.removeEventListener('pointerleave', pointerCancel)
     const shapes = new Set(geometries.values())
     const paints = new Set(materials.values())
+    for (const { border, highlight } of districtLines) {
+      paints.add(border)
+      paints.add(highlight)
+    }
     scene.traverse(node => {
-      if (!node.isMesh) return
+      if (!node.isMesh && !node.isLine) return
       shapes.add(node.geometry)
       paints.add(node.material)
     })
@@ -2486,7 +2689,7 @@ export function createScene(container, callbacks = {}) {
   }
 
   return {
-    render, zoomBy, resetView, focusResident, focusPlace, focusDistrict, focusPoint, setFollow, project, projectResident, setLayer, selectResident, dispose,
+    render, zoomBy, resetView, focusResident, focusPlace, focusDistrict, focusPoint, selectDistrict, setFollow, project, projectResident, setLayer, selectResident, dispose,
     getZoom: () => camera.zoom,
   }
 }

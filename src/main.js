@@ -5,7 +5,8 @@ import {
   MessageCircle, Minus, Moon, Network, Pause, Play, Plus, Radio, Search, Snowflake, Sparkles,
   Sun, Sunrise, Sunset, Trees, TriangleAlert, Users, Utensils, X, Zap, createElement,
 } from 'lucide'
-import { busRoute, districts, places, stops } from './world-data.js'
+import { busRoute, districts, openLand, places, stops } from './world-data.js'
+import { agriculturalHectares, mapAreaKm2 } from './city-planning.js'
 import { createDecisionPanel } from './decision-panel.js'
 import { projectStatus } from './project-work.js'
 import { resources } from './town-economy.js'
@@ -76,6 +77,7 @@ const facility = {
   workshop: { icon: 'Hammer', tone: 'amber', lift: 6, description: '为全镇项目和基础设施提供工程与修缮人员。' },
   factory: { icon: 'Hammer', tone: 'amber', lift: 8, description: '有工人、原料、水电和仓储余量时才排班生产。' },
   research: { icon: 'Radio', tone: 'blue', lift: 8, description: '技术人员在岗运行设备，研发、装配或维持本地通信。' },
+  office: { icon: 'Building2', tone: 'blue', lift: 40, description: '东城商务区的办公场所，居民可以在这里求职和工作。' },
   freight: { icon: 'Bus', tone: 'blue', lift: 8, description: '司机按工单装货，运输到收货点签收。' },
   fire: { icon: 'Hospital', tone: 'rose', lift: 8, description: '消防与急救人员在这里值班，事故后会前往现场协助。' },
   battery: { icon: 'Zap', tone: 'blue', lift: 6, description: '汇集光伏、风电、水电和沼气电，按线路和储能限额调度。' },
@@ -148,7 +150,8 @@ const ui = {
   cityTab: 'systems', systemsTab: 'layout', populationTab: 'distribution', drill: false, deathId: null,
   supplyTab: 'food', qualityItem: 'clothing', drillDistrict: 'east', facilityId: null, facilityDistrict: '', facilityKind: '', governanceTab: 'planning',
   decisionTab: 'round', decisionOption: null, decisionContext: false,
-  layers: { labels: true, residents: true, traffic: true, stops: false, 'water-network': false, 'power-network': false, 'sewer-network': false },
+  selectedDistrict: null,
+  layers: { labels: true, residents: true, traffic: true, stops: false, 'land-use': true, 'water-network': false, 'power-network': false, 'sewer-network': false },
 }
 const app = $('#app')
 
@@ -158,14 +161,14 @@ function actionButton(action, glyph, label, extra = '') {
 
 app.innerHTML = `
   <header class="masthead">
-    <a class="brand" href="./" aria-label="松风镇首页">
+    <a class="brand" href="#" data-action="tab" data-value="city" aria-label="松风市城市规划">
       <span class="brand-mark">${icon('Trees', 25)}</span>
-      <span class="brand-text"><strong>松风镇</strong><small>实时城镇模拟</small></span>
+      <span class="brand-text"><strong>松风市</strong><small>实时城市模拟</small></span>
     </a>
     <nav class="main-nav" aria-label="主要导航">
-      <button type="button" class="nav-button" data-action="tab" data-value="map">${icon('Map', 18)}<span>城镇地图</span></button>
+      <button type="button" class="nav-button" data-action="tab" data-value="map">${icon('Map', 18)}<span>城市地图</span></button>
       <button type="button" class="nav-button" data-action="tab" data-value="residents">${icon('Users', 18)}<span>居民档案</span></button>
-      <button type="button" class="nav-button is-active" data-action="tab" data-value="city" aria-current="page">${icon('Building2', 18)}<span>城镇运行</span></button>
+      <button type="button" class="nav-button is-active" data-action="tab" data-value="city" aria-current="page">${icon('Building2', 18)}<span>城市运行</span></button>
       <button type="button" class="nav-button" data-action="tab" data-value="population">${icon('FileText', 18)}<span>人口报告</span></button>
       <button type="button" class="nav-button" data-action="tab" data-value="events">${icon('List', 18)}<span>事件日志</span></button>
     </nav>
@@ -175,11 +178,12 @@ app.innerHTML = `
     </div>
   </header>
   <main class="town-layout">
-    <section class="map-frame" aria-label="松风镇 3D 地图">
+    <section class="map-frame" aria-label="松风市 3D 地图">
       <div class="world" id="world"></div>
       <div class="weather-overlay" aria-hidden="true"></div>
-      <div class="district-labels" role="region" aria-label="城镇分区">
-        ${Object.values(districts).map(district => `<button type="button" class="district-label" data-action="district" data-value="${district.id}" style="--district:${district.color}" hidden><i></i><strong>${district.name}</strong><small></small></button>`).join('')}
+      <div class="district-labels" role="region" aria-label="松风市用地分区">
+        ${Object.values(districts).map(district => `<button type="button" class="district-label" data-action="district" data-value="${district.id}" aria-label="查看${district.name}规划" style="--district:${district.color}" hidden><i></i><strong>${district.name}</strong><small></small></button>`).join('')}
+        ${openLand.map(area => `<button type="button" class="landmark-label" data-action="place" data-value="${area.site}" data-landmark="${area.id}" hidden>${area.name}</button>`).join('')}
       </div>
       <div class="map-labels" aria-label="地图地点">
         ${markedPlaces.filter((id) => places[id]).map((id) => {
@@ -193,14 +197,15 @@ app.innerHTML = `
       <div class="speech-layer" role="region" aria-label="居民现场对话"></div>
       <div class="map-heading">
         <span class="map-heading-icon">${icon('Map', 19)}</span>
-        <div><h1>松溪两岸</h1><button class="map-population" type="button" data-action="tab" data-value="residents" aria-label="查看全部 ${state.residents.length} 位居民"><i></i><b>${state.residents.length}</b> 位居民${icon('ChevronRight', 12)}</button></div>
+        <div><h1>松风全市</h1><button class="map-population" type="button" data-action="tab" data-value="residents" aria-label="查看全部 ${state.residents.length} 位居民"><i></i><b>${state.residents.length}</b> 位居民${icon('ChevronRight', 12)}</button><small class="map-extent">${mapAreaKm2.toFixed(2)} 平方公里</small></div>
+        <button type="button" class="land-switch" data-action="land-layer" aria-pressed="true">${icon('Layers3', 14)}<span>用地</span></button>
       </div>
       <button type="button" class="map-weather" data-action="tab" data-value="city" aria-label="查看天气与城镇运行"></button>
       <div class="map-tools">
         ${actionButton('layers', 'Layers3', '地图图层', 'aria-expanded="false" aria-controls="layer-menu"')}
         <div id="layer-menu" class="layer-menu" hidden>
           <strong>显示图层</strong>
-          ${[['labels','MapPin','设施标签'],['residents','Users','居民'],['traffic','CarFront','车辆'],['stops','Bus','公交站'],
+          ${[['land-use','Layers3','用地分区'],['labels','MapPin','设施标签'],['residents','Users','居民'],['traffic','CarFront','车辆'],['stops','Bus','公交站'],
             ['water-network','Droplets','供水管网'],['sewer-network','Droplets','排污与再生水'],['power-network','Zap','配电线路']].map(([id, glyph, label]) => `
             <label>${icon(glyph, 16)}<span>${label}</span><input type="checkbox" data-layer="${id}" ${ui.layers[id] ? 'checked' : ''}></label>
           `).join('')}
@@ -251,6 +256,13 @@ try {
   world.innerHTML = `<div class="graphics-error">${icon('Map', 36)}<h2>当前浏览器无法显示 3D 地图</h2><p>可以在居民档案和事件日志中继续查看小镇的运行情况。</p></div>`
 }
 
+const mapCanvas = $('.town-canvas', world)
+if (mapCanvas) stage.addEventListener('wheel', (event) => {
+  if (!event.target.closest('.map-labels, .district-labels, .speech-layer')) return
+  event.preventDefault()
+  mapCanvas.dispatchEvent(new WheelEvent('wheel', event))
+}, { passive: false })
+
 const panelHeader = $('.panel-header')
 const panelContent = $('.panel-content')
 const dayUI = $('[data-ref="day"]')
@@ -264,6 +276,11 @@ const speechLayer = $('.speech-layer')
 const speechBubbles = new Map()
 const labels = $$('.poi-label')
 const districtLabels = $$('.district-label')
+const landLabels = $$('.landmark-label').map(label => {
+  const area = openLand.find(item => item.id === label.dataset.landmark)
+  const [left, , right] = area.outline
+  return { label, area, x: (left.x + right.x) / 2, z: (left.z + right.z) / 2 }
+})
 const mapMarkers = new Map()
 const incidentLabels = $('.incident-labels')
 const incidentPins = new Map()
@@ -459,7 +476,7 @@ function renderProvisions(resident) {
     ${groceries > 0.01 ? `<p>随身携带 ${groceries.toFixed(1)} 份食材，待带回家中。</p>` : ''}
     ${purchase ? `<p>最近在${safe(placeName(purchase.place))}购买 ${purchase.quantity.toFixed(1)} 份 · ${formatClock(purchase.time)}${purchase.checkId ? ' · 查验 ' + safe(purchase.checkId) : ''}</p>` : ''}
     ${stocked ? `<p>最近入库 ${safe(stocked.buyer)}带回 ${stocked.quantity.toFixed(1)} 份 · ${formatClock(stocked.time)}</p>` : ''}
-    ${meal ? `<p>上一餐 ${meal.mealType === 'homeCooked' ? '在家做饭 · ' : meal.mealType === 'homeFresh' ? '在家吃鲜食 · ' : meal.mealType === 'packedLunch' ? '家里带的便当 · ' : ''}${safe(meal.goods.map(id => foodTypes[id].name).join('、'))} · ${safe(placeName(meal.place))}</p>` : ''}
+    ${meal ? `<p>上一餐 ${meal.mealType === 'homeCooked' ? '在家做饭 · ' : meal.mealType === 'homeFresh' ? '在家吃即食食物 · ' : meal.mealType === 'packedLunch' ? '家里带的便当 · ' : ''}${safe(meal.goods.map(id => foodTypes[id].name).join('、'))} · ${safe(placeName(meal.place))}</p>` : ''}
     <div class="supply-ingredients">${Object.entries(householdGoods).map(([id, spec]) =>
       `<span>${safe(spec.label)} <b>${Math.floor((provisions[id] ?? 0) * 100)}%</b></span>`).join('')}</div>
     ${retail.map(([id, entry]) => `<p>最近${goods[id].name} · ${safe(placeName(entry.place))} · ${entry.residentId && entry.residentId !== resident.id ? `${safe(entry.name)} 代购 ` : ''}实付 ${entry.paid.toFixed(2)} 镇币</p>`).join('')}
@@ -472,10 +489,14 @@ function renderProvisions(resident) {
 function renderCareRecord(resident) {
   const medical = resident.medical
   const last = medical?.last
+  const escort = medical?.lastEscort
+  const guardian = resident.healthTrip?.guardian && town.resident(resident.healthTrip.guardian)
   const order = medical?.order?.expires > state.time ? medical.order : null
-  if (!last && !order) return ''
+  if (!last && !order && !escort && !guardian) return ''
   return `<section class="panel-section resident-supply">${sectionTitle('就医记录')}
-    ${last ? `<p>${safe(placeName(last.place))} · ${safe(medicalPrograms[last.program]?.name)} · ${safe(last.name)}接诊</p>` : ''}
+    ${last ? `<p>${safe(placeName(last.place))} · ${safe(medicalPrograms[last.program]?.name)} · ${safe(last.name)}接诊${last.guardianName ? ` · ${safe(last.guardianName)}陪同` : ''}</p>` : ''}
+    ${guardian ? `<p>${safe(guardian.name)}正在陪同前往${safe(placeName(resident.healthTrip.site))}或办理交接。</p>` : ''}
+    ${escort ? `<p>${safe(escort.guardianName)} · ${safe(escort.reason)}${escort.summarized ? ' · 按日结算' : ''}</p>` : ''}
     ${order ? `<p>待办理 ${safe(medicalPrograms[order.program]?.name)} · ${safe(order.reason)}。</p>` : ''}</section>`
 }
 
@@ -617,14 +638,16 @@ function renderPlaceVisitors(residents) {
 }
 function renderStop(stop) {
   const buses = state.vehicles?.filter((vehicle) => vehicle.kind === 'bus') ?? []
-  const nextStopIndex = (busRoute.stops.indexOf(stop.id) + 1) % busRoute.stops.length
-  const nextBoarding = busRoute.trip(stop.id, busRoute.stops[nextStopIndex], state.busClock)
-  const wantedTime = state.time + nextBoarding.wait / state.busRate
+  const wantedTime = state.time + (busRoute.nextAt(stop.id, state.busClock) - state.busClock) / state.busRate
+  const lines = busRoute.lines.filter(line => line.stops.includes(stop))
+  const servedStops = [...new Set(lines.flatMap(line => line.stops))]
   const present = buses.find(bus => bus.stopId === stop.id)
+  const notice = !busRoute.available(new Set(state.urban.blocked)) ? '沿线道路封闭，班车暂缓'
+    : state.busRate <= 0.1 ? '车辆待补能' : present ? '公交正在站内' : `下一班约 ${formatClock(wantedTime)} 到站`
   return `
-    <div class="place-hero tone-blue"><span>${icon('Bus', 33)}</span><strong>${safe(stop.name)}</strong><p>${safe(busRoute.name)} · ${present ? '公交正在站内' : `下一班约 ${formatClock(wantedTime)} 到站`}</p></div>
-    ${sectionTitle('环线站点')}
-    <div class="stop-list">${stopList.map((item) => `<button type="button" class="${item.id === stop.id ? 'is-current-stop' : ''}" data-action="stop" data-value="${safe(item.id)}"><i></i><strong>${safe(item.name)}</strong>${buses.some(bus => bus.stopId === item.id) ? '<small>公交在站</small>' : ''}</button>`).join('')}</div>
+    <div class="place-hero tone-blue"><span>${icon('Bus', 33)}</span><strong>${safe(stop.name)}</strong><p>${lines.map(line => safe(line.name)).join(' · ')} · ${notice}</p></div>
+    ${sectionTitle('同线站点')}
+    <div class="stop-list">${servedStops.map((item) => `<button type="button" class="${item.id === stop.id ? 'is-current-stop' : ''}" data-action="stop" data-value="${safe(item.id)}"><i></i><strong>${safe(item.name)}</strong>${buses.some(bus => bus.stopId === item.id) ? '<small>公交在站</small>' : ''}</button>`).join('')}</div>
   `
 }
 
@@ -668,7 +691,7 @@ function renderPanel(force = false) {
   }
   if (ui.tab === 'city') {
     const details = ui.cityTab === 'facilities' && ui.facilityId ? renderPlace(places[ui.facilityId]) : ''
-    setPanelContent(header('城镇运行', 'Building2'), views.city(ui, details), force)
+    setPanelContent(header('城市运行', 'Building2'), views.city(ui, details), force)
     return
   }
   if (ui.tab === 'population') {
@@ -756,9 +779,12 @@ function selectStop(id) {
 function selectDistrict(id) {
   if (!districts[id]) return
   stopFollowing()
+  ui.selectedDistrict = id
+  ui.cityTab = 'systems'
+  ui.systemsTab = 'layout'
+  setMapLayer('land-use', true)
   scene?.focusDistrict(id)
-  changeTab('residents', null, id)
-  revealOnMobile($('.inspector'))
+  changeTab('city')
 }
 function selectConversation(id) {
   const active = state.conversations?.find((conversation) => conversation.id === id)
@@ -852,6 +878,7 @@ app.addEventListener('click', (event) => {
   const { action, value } = button.dataset
   switch (action) {
     case 'tab':
+      if (button.tagName === 'A') event.preventDefault()
       changeTab(value)
       revealOnMobile(value === 'map' ? stage : $('.inspector'))
       break
@@ -893,10 +920,14 @@ app.addEventListener('click', (event) => {
     }
     case 'city-tab': ui.cityTab = value; ui.facilityId = null; renderPanel(true); break
     case 'systems-tab': ui.systemsTab = value; renderPanel(true); break
-    case 'focus-area':
-      stopFollowing()
-      scene?.focusDistrict(value)
-      revealOnMobile(stage)
+    case 'focus-area': selectDistrict(value); revealOnMobile(stage); break
+    case 'district-residents': changeTab('residents', null, value); revealOnMobile($('.inspector')); break
+    case 'land-layer': setMapLayer('land-use', !ui.layers['land-use']); break
+    case 'clear-district':
+      ui.selectedDistrict = null
+      scene?.selectDistrict(null)
+      scene?.resetView()
+      renderPanel(true)
       break
     case 'grid-drill': {
       const incident = town.command('incident', { type: 'power', edge: value, drill: true })
@@ -988,7 +1019,13 @@ app.addEventListener('click', (event) => {
       renderPanel()
       break
     }
-    case 'reset-view': stopFollowing(); scene?.resetView(); renderPanel(); break
+    case 'reset-view':
+      stopFollowing()
+      ui.selectedDistrict = null
+      scene?.selectDistrict(null)
+      scene?.resetView()
+      renderPanel()
+      break
     case 'zoom-in': scene?.zoomBy(1.2); break
     case 'zoom-out': scene?.zoomBy(1 / 1.2); break
     case 'layers':
@@ -1027,6 +1064,7 @@ function setMapLayer(layer, enabled) {
   ui.layers[layer] = enabled
   const input = `[data-layer="${layer}"]`
   if ($(input)) $(input).checked = enabled
+  if (layer === 'land-use') $('[data-action="land-layer"]').setAttribute('aria-pressed', String(enabled))
   if (layer !== 'labels' && layer !== 'stops') scene?.setLayer(layer, enabled)
   updateLabels()
 }
@@ -1128,7 +1166,9 @@ function refreshMapSummary() {
     weatherButton.classList.toggle('weather-alert', weather.severity >= 0.65)
   }
   for (const [index, label] of districtLabels.entries()) {
-    const countText = districtBreakdown[index].count + ' 人'
+    const district = districtBreakdown[index]
+    const hectares = agriculturalHectares[label.dataset.value]
+    const countText = hectares ? `${hectares.toFixed(1)} 公顷农用地` : district.beds ? `${district.count} 人` : `${district.positions} 岗位`
     if ($('small', label).textContent !== countText) $('small', label).textContent = countText
   }
 }
@@ -1204,7 +1244,7 @@ function updateLabels() {
     element.hidden = false
     element.style.transform = `translate3d(${Math.round(point.x)}px,${Math.round(y)}px,0) translate(-50%,-100%)`
   }
-  if (ui.layers.residents && resident && !speaking.has(resident.id)) {
+  if (ui.layers.residents && resident && !speaking.has(resident.id) && (!ui.layers['land-use'] || zoom >= 1.34)) {
     const tag = `${resident.id}:${Boolean(state.followingId)}`
     if (tag !== previousPin) {
       previousPin = tag
@@ -1217,7 +1257,7 @@ function updateLabels() {
     const id = element.dataset.value
     const isStop = element.dataset.action === 'stop'
     const item = isStop ? stopList.find((stop) => stop.id === id) : places[id]
-    const active = isStop ? ui.layers.stops : ui.layers.labels && (zoom >= 1.38 || markedPlaces.indexOf(id) < 16)
+    const active = isStop ? ui.layers.stops : ui.layers.labels && (zoom >= 1.47 || !ui.layers['land-use'] && markedPlaces.indexOf(id) < 16)
     if (!active || !item) {
       element.hidden = true
       return
@@ -1225,12 +1265,30 @@ function updateLabels() {
     element.classList.toggle('is-poi-selected', (isStop ? ui.stop : ui.place) === id)
     placeLabel(element, scene.project(item.x, item.z, isStop ? 3.2 : (placeDetails[id] ?? facility[item.type]).lift), width < 600 ? 37 : 65, !isStop)
   })
-  for (const label of districtLabels) {
+  const districtPins = []
+  const primary = ['grainbelt', 'rangeland', 'westborough', 'northborough', 'eastborough', 'southborough', 'greenbelt', 'estuarypark', 'center']
+  const orderedLabels = districtLabels.slice().sort((a, b) => {
+    const priority = label => label.dataset.value === ui.selectedDistrict ? -1 : primary.includes(label.dataset.value) ? primary.indexOf(label.dataset.value) : 20
+    return priority(a) - priority(b)
+  })
+  for (const label of orderedLabels) {
     const district = districts[label.dataset.value]
     const point = scene.project(district.x, district.z, 12)
     const offscreen = !point.visible || point.x < 51 || point.x > width - 51 || point.y < 68 || point.y > height - 110
-    label.hidden = zoom > 1.45 || offscreen
-    if (!label.hidden) label.style.transform = `translate3d(${Math.round(point.x)}px,${Math.round(point.y)}px,0) translate(-50%,-50%)`
+    const selected = ui.selectedDistrict === district.id
+    const collision = districtPins.some(pin => Math.abs(pin.x - point.x) < (width < 600 ? 92 : 126) && Math.abs(pin.y - point.y) < 40)
+    label.hidden = !ui.layers['land-use'] || zoom > 2.8 && !selected || offscreen || collision
+    label.classList.toggle('is-district-selected', selected)
+    if (!label.hidden) {
+      districtPins.push(point)
+      label.style.transform = `translate3d(${Math.round(point.x)}px,${Math.round(point.y)}px,0) translate(-50%,-50%)`
+    }
+  }
+  for (const { label, area, x, z } of landLabels) {
+    const show = ui.layers['land-use'] && ui.selectedDistrict === places[area.site].district
+      && (area.use !== 'reserved' || !state.urban.assets[area.site].active)
+    if (show) placeLabel(label, scene.project(x, z, 3), 45, true)
+    else label.hidden = true
   }
   positionIncidentLabels(width, height)
   if (!mapResident.hidden) speaking.add(resident.id)

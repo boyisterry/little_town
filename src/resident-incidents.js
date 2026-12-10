@@ -5,7 +5,7 @@ import { setMood } from './population.js'
 const rank = { heard: 0, affected: 1, witness: 2, responder: 3, injured: 4 }
 const tones = { heard: '听闻', affected: '受到影响', witness: '目击', responder: '接到处置通知', injured: '当事人' }
 const near = (a, b) => Math.hypot(a.x - b.x, a.z - b.z)
-const disruption = event => event.type === 'pipe' ? '停水' : '停电'
+const disruption = event => event.type === 'pipe' ? '停水' : event.type === 'fire' ? '火情' : '停电'
 
 export function markIncident(person, incident, role, time, source) {
   const memories = person.incidentMemory ??= []
@@ -80,6 +80,12 @@ export function eventUtterances({ incident, speaker, listener, memory }, time) {
   const district = districts[incident.district].name
   const venue = places[incident.place].name
   const recovered = Boolean(incident.resolved)
+  if (incident.type === 'fire') {
+    const headline = memory.role === 'responder' ? `接到${venue}的火情通知，救援队正在集合。`
+      : `${venue}发生了火情，那里的住户需要临时住处。`
+    return [[speaker.id, headline], [listener.id, '我去确认家人是否已到安全住处。'],
+      [speaker.id, recovered ? '火情已控制了，受损住处还要等验收。' : '现场交给消防员处置，住户先去安全地点。']]
+  }
   if (incident.type !== 'traffic') {
     const outage = disruption(incident)
     const need = incident.type === 'pipe' ? '取水' : '用电'
@@ -113,7 +119,7 @@ export function responseActions(resident, state, clinic, time = state.time) {
     if (time >= incident.until) continue
     const memory = resident.incidentMemory?.find(item => item.id === incident.id)
     if (!memory) continue
-    const source = incident.type === 'traffic' ? '交通事故' : disruption(incident) + '故障'
+    const source = incident.type === 'traffic' ? '交通事故' : incident.type === 'fire' ? '住宅火情' : disruption(incident) + '故障'
     const locus = places[incident.place].name
     const build = (verb, kind, destination, label, bonus) => ({
       id: `${verb}:${incident.id}`, nodeId: `incident-${verb}`, effect: verb, kind, destination, label,
@@ -131,19 +137,22 @@ export function responseActions(resident, state, clinic, time = state.time) {
       continue
     }
     if (resident.age < 6 || (memory.acted && memory.role !== 'responder')) continue
-    if (memory.role === 'responder' && (!incident.networkEdge || canTakeRepairShift(state, resident, incident))
+    if (memory.role === 'responder' && (!(incident.networkEdge || incident.type === 'fire') || canTakeRepairShift(state, resident, incident))
       && !(resident.medicalLeaveDay > Math.floor(time / 1440))) {
       const service = places[resident.work]?.service
       const repair = incident.type !== 'traffic' || service === 'repair' || service === 'order'
+      const interruption = (incident.affectedLots?.length ?? 0) * 1.3 + Math.floor((time - incident.start) / 45)
+      const urgency = incident.networkEdge ? 135 + Math.min(42, interruption) : 67
       if (repair && incident.networkEdge && !incident.partsUsed && resident.repairPart?.item !== (incident.type === 'pipe' ? 'pipes' : 'fixtures')) {
-        const supply = repairSupply(state, incident)
-        if (supply) options.push({ ...build('collect-repair', 'errand', supply.source, `到${places[supply.source].name}领取抢修件`, 69),
+        const supply = repairSupply(state, incident, resident)
+        if (supply) options.push({ ...build('collect-repair', 'repair', supply.source, `到${places[supply.source].name}领取抢修件`, urgency),
           nodeId: 'incident-repair', source: '抢修工单 · 领到备件后可到现场施工' })
         continue
       }
       options.push(build(repair ? 'repair' : 'aid', 'repair', incident.place,
-        service === 'order' ? `到${locus}指挥车辆并清理现场`
-          : repair ? `到${locus}参与现场抢修` : `到${locus}附近查看伤者情况`, 67))
+        incident.type === 'fire' ? `到${locus}执行消防救援`
+          : service === 'order' ? `到${locus}指挥车辆并清理现场`
+          : repair ? `到${locus}参与现场抢修` : `到${locus}附近查看伤者情况`, urgency))
     }
     if (!incident.reportedBy && memory.role === 'witness' && resident.age >= 12) {
       options.push(build('report', 'support', resident.location, `通知镇务并说明${locus}附近的情况`, 45))

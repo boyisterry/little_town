@@ -2,7 +2,7 @@ import { DAY_MINUTES, INITIAL_POPULATION, RETIREMENT_AGE, YEAR_DAYS, dailyChance
 import { foodAmount, foodDemand, foodMarkets } from './food-chain.js'
 import { availableUtility, utilityStatus } from './utility-network.js'
 import { places } from './world-data.js'
-import { canTeach, guardiansOf, nurseryCapacity, nurserySites, nurseryTravelLimit } from './family-care.js'
+import { canTeach, guardiansOf, hasSchoolHandoff, nurseryCapacity, nurserySites, nurseryTravelLimit } from './family-care.js'
 import { familyFundAvailable, payFamilySupport } from './town-finance.js'
 import { developmentTuning, seededUnit } from './resident-development.js'
 import { searchResident } from './resident-search.js'
@@ -52,14 +52,18 @@ export function updatePopulationPolicy(state, occupied) {
   return policy.last
 }
 
+const preschoolAge = child => child.age >= 3 && child.age < 6
+const careCampus = child => child.schoolCare?.phase === 'school' ? child.schoolCare.school : child.work
+
 export function familyCareCapacity(context) {
   const { state, careerSiteOpen } = context
   const day = dayOf(state.time)
   const teachers = new Map()
   const enrolled = new Map()
   for (const person of state.residents) {
-    if (person.age >= 3 && person.age < 6 && places[person.work]?.service === 'nursery') {
-      enrolled.set(person.work, (enrolled.get(person.work) ?? 0) + 1)
+    const site = careCampus(person)
+    if (places[site]?.service === 'nursery' && (preschoolAge(person) || hasSchoolHandoff(person))) {
+      enrolled.set(site, (enrolled.get(site) ?? 0) + 1)
     }
     if (places[person.work]?.service !== 'nursery' || !canTeach(person) || person.needs.health < 38 || person.medicalLeaveDay > day) continue
     const actuallyWorked = person.workAttendance >= 48 || (person.career.lastPay?.place === person.work
@@ -82,15 +86,18 @@ function closestCare(context, home, services, room = true) {
 
 export function settleNurseryEnrollment(context, services) {
   const { state, milestone } = context
-  const children = state.residents.filter(person => person.age >= 3 && person.age < 6)
+  const children = state.residents.filter(preschoolAge)
   for (const site of services) site.enrolled = 0
   const byCampus = new Map(services.map(site => [site.place, site]))
+  for (const child of state.residents) {
+    const existing = byCampus.get(careCampus(child))
+    if (existing && hasSchoolHandoff(child)) existing.enrolled++
+  }
   const waiting = []
   for (const child of children) {
+    if (hasSchoolHandoff(child)) continue
     const existing = byCampus.get(child.work)
-    if (child.schoolCare?.claim || ['walking', 'school', 'stranded'].includes(child.schoolCare?.phase)) {
-      if (existing) existing.enrolled++
-    } else if (existing && existing.enrolled < existing.seats && context.routeDistance(child.home, existing.place) <= nurseryTravelLimit) {
+    if (existing && existing.enrolled < existing.seats && context.routeDistance(child.home, existing.place) <= nurseryTravelLimit) {
       existing.enrolled++
     } else waiting.push(child)
   }
@@ -106,7 +113,7 @@ export function settleNurseryEnrollment(context, services) {
   }
   state.urban.populationPolicy.care = {
     day: dayOf(state.time), sites: services.map(site => ({ ...site })), preschool: children.length,
-    enrolled: services.reduce((sum, site) => sum + site.enrolled, 0),
+    enrolled: children.filter(child => byCampus.has(careCampus(child))).length,
   }
 }
 

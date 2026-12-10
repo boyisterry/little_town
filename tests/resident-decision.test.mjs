@@ -105,6 +105,54 @@ test('the full feasible menu keeps positive probability and a low-probability ac
   assert(rare.probability < 0.01)
 })
 
+test('adding duration aliases does not crowd different arrangements out of the search', () => {
+  const initial = {}
+  const terminal = {}
+  const run = copies => searchResident({
+    initial,
+    actionsFor: model => model === initial ? [
+      ...Array.from({ length: copies }, (_, i) => ({ id: `walk-${i}`, choiceGroup: 'walk', kind: 'leisure' })),
+      ...Array.from({ length: 15 }, (_, i) => ({ id: `plan-${i}`, kind: 'rest' })),
+    ] : [],
+    assess: (_model, option) => ({ chance: 1, success: { projected: terminal, reward: option.choiceGroup ? 21 : 8 } }),
+    random: randomSource(21),
+  }).summary
+  const single = run(1)
+  const repeated = run(30)
+  assert.equal(repeated.candidateCount, 45)
+  assert.equal(repeated.candidateGroupCount, 16)
+  assert.equal(repeated.visitedGroupCount, 16)
+  assert(repeated.visitedCount >= repeated.visitedGroupCount)
+  assert(repeated.options.filter(option => !option.choiceGroup).every(option => option.visits > 0))
+  const walkWeight = plan => plan.options.filter(row => row.choiceGroup === 'walk').reduce((sum, row) => sum + row.probability, 0)
+  assert(Math.abs(walkWeight(single) - walkWeight(repeated)) < 1e-12)
+})
+
+test('impossible follow-ups never earn a rollout reward or an expanded edge', () => {
+  const start = {}
+  const continuation = {}
+  const done = {}
+  const setup = { id: 'setup', kind: 'development' }
+  const legal = { id: 'open', kind: 'study' }
+  const impossible = { id: 'closed', kind: 'study' }
+  const run = options => searchResident({
+    initial: start,
+    actionsFor: model => model === start ? [setup] : model === continuation ? options : [],
+    assess: (_model, option) => ({
+      chance: option === impossible ? 0 : 1,
+      success: { reward: option === legal ? 10 : 3, projected: option === setup ? continuation : done },
+      failure: { reward: -40, projected: done },
+    }),
+    random: randomSource(34),
+  }).root.children[0]
+  const viable = run([impossible, legal])
+  assert.equal(viable.score, 10.2)
+  assert.deepEqual(viable.children.map(child => child.action.id), [legal.id])
+  const blocked = run([impossible])
+  assert.equal(blocked.score, 3)
+  assert.deepEqual(blocked.children, [])
+})
+
 test('savings, paid income and local reports contribute separate measured weights', () => {
   const resident = { home: 'home02', kind: 'worker', career: { days: 70, level: 1 }, age: 31,
     education: 68, grief: 0, relationships: {}, relationTypes: {} }
@@ -122,20 +170,37 @@ test('savings, paid income and local reports contribute separate measured weight
 
 test('invitations, confirmations, conversations and real deliveries leave matching causal records', () => {
   const town = createSimulation()
-  town.command('advance', 145)
+  const start = town.state.time
+  let recommendation
+  // Observe the recommendation when it first reaches a plan, before its conversation scrolls off the feed.
+  while (town.state.time < start + 145) {
+    town.command('advance', 5)
+    const listener = town.state.residents.find(person => person.plan.options.some(option => option.nodeId === 'peer-recommendation'))
+    if (!listener) continue
+    recommendation = listener.plan.options.find(option => option.nodeId === 'peer-recommendation')
+    const { trigger } = recommendation
+    const conversation = town.state.events.find(entry => entry.conversationId === trigger.conversationId)
+    assert(conversation, 'a new recommendation must refer to a real conversation')
+    assert.equal(trigger.type, 'recommendation')
+    assert.equal(conversation.time, trigger.time)
+    assert(conversation.residentIds.includes(listener.id))
+    assert(conversation.lines.some(line => line.residentId === trigger.actorId))
+    break
+  }
+  assert(recommendation)
+
+  town.command('advance', start + 145 - town.state.time)
   let receiver
-  let tip
   let meal
   for (let minute = 0; minute <= 300; minute += 15) {
     receiver = town.state.residents.find(person => person.plan.options.some(option => option.nodeId === 'peer-invitation'))
     const options = town.state.residents.flatMap(person => person.plan.options)
-    tip = options.find(option => option.trigger?.type === 'recommendation')
     meal = options.find(option => option.trigger?.type === 'delivery' && town.state.urban.food.receipts.some(entry =>
       entry.to === option.place && entry.time === option.trigger.time && entry.driverId === option.trigger.actorId))
-    if (receiver && tip && meal) break
+    if (receiver && meal) break
     town.command('advance', 15)
   }
-  assert(receiver && tip && meal)
+  assert(receiver && meal)
   const invited = receiver.plan.options.find(option => option.nodeId === 'peer-invitation')
   assert(invited)
   const inviter = town.resident(invited.trigger.actorId)
@@ -146,10 +211,6 @@ test('invitations, confirmations, conversations and real deliveries leave matchi
   const receipt = town.state.urban.food.receipts.find(entry =>
     entry.to === meal.place && entry.time === meal.trigger.time && entry.driverId === meal.trigger.actorId)
   assert(receipt.units > 0)
-  const conversation = [...town.state.events, ...town.state.chronicle]
-    .find(entry => entry.conversationId === tip.trigger.conversationId)
-  assert(conversation.lines.some(line => line.residentId === tip.trigger.actorId))
-
   const restored = createSimulation(14573, town.snapshot())
   assert.deepEqual(restored.resident(receiver.id).plan, receiver.plan)
   assert.deepEqual(restored.resident(receiver.id).decisionHistory, receiver.decisionHistory)

@@ -13,6 +13,20 @@ export const resources = {
 
 export const availableStock = (state, item) => state.urban.economy.stock[item]
 
+export function reservedProjectMaterials(state) {
+  const reserved = {}
+  for (const project of state.urban.projects) {
+    if (project.status !== 'building' || !(project.escrow > 0)) continue
+    const phase = project.work?.stages.find(stage => stage.labor < stage.goal - 0.000001)
+    if (!phase || phase.consumed) continue
+    for (const [item, ordered] of Object.entries(phase.ordered)) {
+      const needed = Math.max(0, Math.min(ordered, phase.materials[item] - (phase.received[item] ?? 0)))
+      reserved[item] = Math.min(16, (reserved[item] ?? 0) + needed)
+    }
+  }
+  return reserved
+}
+
 export function withdraw(state, id, amount) {
   const economy = state.urban.economy
   const moved = Math.min(amount, economy.stock[id])

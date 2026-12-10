@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSimulation } from '../src/simulation.js'
-import { places, riverConnections, riverEast, riverWest, routeBetween } from '../src/world-data.js'
+import { cityPoint, places, riverConnections, riverEast, riverWest, routeBetween } from '../src/world-data.js'
 import { drawUtility, refillNetwork, utilityStatus } from '../src/utility-network.js'
 import { runProduction } from '../src/town-economy.js'
 import { claimIndustry, deliverIndustry, industryOffers, industryStock, loadIndustry } from '../src/urban-industry.js'
 
-test('riverfront plants follow flow direction and either bridge can route a shipment', () => {
+test('riverfront plants follow flow direction and open bridges route shipments', () => {
   assert(riverConnections.intake.z < places.waterworks.z)
   assert(places.waterworks.z < places.wastewater_plant.z)
   assert(places.waterworks.x < riverWest(places.waterworks.z))
@@ -20,7 +20,10 @@ test('riverfront plants follow flow direction and either bridge can route a ship
     const bridgeZ = closure === north ? 87 : -77
     assert(route.points.some(point => point.x >= 104 && point.x <= 145 && Math.abs(point.z - bridgeZ) < 3))
   }
-  assert.equal(routeBetween('hospital', 'freight_hub', 'car', new Set([north, south])).distance, Infinity)
+  const detour = routeBetween('hospital', 'freight_hub', 'car', new Set([north, south]))
+  const newBridge = cityPoint({ x: 120, z: 227 })
+  assert(detour.points.some(point => point.x > newBridge.x && Math.abs(point.z - newBridge.z) < 2))
+  assert.equal(routeBetween('hospital', 'freight_hub', 'car', new Set([north, south, 'x:227:82'])).distance, Infinity)
 })
 
 test('a critical site can use both a tie feeder and a finite local battery', () => {

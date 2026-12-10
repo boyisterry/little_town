@@ -1,5 +1,5 @@
 import { places } from './world-data.js'
-import { medicalPrograms } from './care-data.js'
+import { healthIntentPrograms, medicalPrograms } from './care-data.js'
 
 // A leaf is an intent at a particular venue with a time commitment, effects and prerequisites.
 const home = [
@@ -176,6 +176,7 @@ for (const place of Object.values(places)) {
   const intents = place.features === 'woodland' ? rows.concat(woodland) : rows
   for (const [id, phrase, kind, effects, requirement, commitment] of intents) {
     const parent = service + '/' + id
+    const medicalProgram = kind === 'health' ? healthIntentPrograms[id] : undefined
     roots.get(service).add(parent)
     if (!gates.has(parent)) gates.set(parent, { id: parent, phrase, requirement, commitment })
     const allowedStyles = ['sleep', 'health', 'meal'].includes(kind)
@@ -185,7 +186,8 @@ for (const place of Object.values(places)) {
       const label = (place.beds ? '' : '到' + place.name + ' · ') + phrase + (style.id === 'normal' ? '' : '（' + style.title + '）')
       const leaf = Object.freeze({
         id: key, nodeId: key, parent, label, kind, destination: place.id, style: style.id,
-        choiceGroup: `${parent}/${place.id}`,
+        choiceGroup: medicalProgram ? `medical:${medicalProgram}:${place.id}` : `${parent}/${place.id}`,
+        medicalProgram,
         duration: Math.max(12, Math.round(baseDuration[kind] * style.length)),
         effects: Object.freeze(Object.fromEntries(Object.entries(effects).map(([stat, magnitude]) => [stat, Math.round(magnitude * style.intensity)]))),
         source: '共享决策树', requirement, commitment,
@@ -217,6 +219,7 @@ const dynamic = new Map([
   ['work-shift', { label: '按本人的班次到岗', parent: '职业/班次' }],
   ['school-shift', { label: '按课程安排到校', parent: '教育/日常' }],
   ['school-drop', { label: '送孩子到校并与教职工交接', parent: '家庭/接送' }],
+  ['care-escort', { label: '陪孩子就医并办理返家交接', parent: '家庭/陪诊' }],
   ['school-pickup', { label: '到校接孩子并陪同回家', parent: '家庭/接送' }],
   ['school-recover', { label: '接回照护中断的孩子', parent: '家庭/接送' }],
   ['school-wait', { label: '在校或在安全地点等待交接', parent: '教育/照护' }],
@@ -238,6 +241,11 @@ const dynamic = new Map([
   ['growth-infant', { label: '早期探索与发出信号', parent: '成长/新生与幼儿' }],
   ['growth-preschool', { label: '学龄前自主游戏与练习', parent: '成长/学龄前' }],
   ['growth-primary', { label: '在家学习、游戏和求助', parent: '成长/小学' }],
+  ['growth-movement', { label: '练习身体协调', parent: '成长/动作探索' }],
+  ['growth-language', { label: '尝试说出熟悉事物的名字', parent: '成长/语言' }],
+  ['growth-self-care', { label: '练习独立穿衣和收纳', parent: '成长/生活自理' }],
+  ['growth-school-prep', { label: '整理上学用品', parent: '成长/上学准备' }],
+  ['growth-talk-feelings', { label: '和家人说出自己的感受', parent: '成长/情绪表达' }],
   ['growth-future', { label: '了解可行的成年去向', parent: '成长/中学' }],
   ['growth-adult-path', { label: '推演升学、就业与试岗', parent: '成长/成年起步' }],
   ['career-application', { label: '向实际空缺投递申请', parent: '职业/双向招聘' }],
@@ -278,6 +286,10 @@ const dynamic = new Map([
   ['food-haul', { label: '装运食材并签收入库', parent: '职业/物流' }],
   ['industry-haul', { label: '按工单装运原料、成品或回收物', parent: '职业/物流' }],
   ['food-purchase', { label: '到有货的市场采购食材', parent: '生活/供给' }],
+  ...[['staple', '谷物豆类'], ['protein', '蛋肉鱼豆'], ['produce', '蔬果'], ['sealed', '密封即食餐']].flatMap(([id, label]) => [
+    [`home-menu-${id}`, { label: `使用库存中的${label}用餐`, parent: '生活/饮食' }],
+    [`buy-menu-${id}`, { label: `按批次购买${label}`, parent: '生活/供给' }],
+  ]),
   ['food-home', { label: '把采购的食材送到家中', parent: '生活/供给' }],
   ['utility-water', { label: '在有水的取水点补水', parent: '生活/供给' }],
   ['utility-power', { label: '去有电的设施休息和充电', parent: '生活/供给' }],
@@ -385,7 +397,7 @@ function motivation(requirement, profile, projected) {
   }
 }
 
-export function sharedCandidates(profile, projected, isOpen, projectedSearch = false) {
+export function sharedCandidates(profile, projected, isOpen, projectedSearch = false, canUse = () => true) {
   const options = []
   const { resident } = profile
   const stress = projected.stress ?? resident.mood.stress
@@ -395,6 +407,8 @@ export function sharedCandidates(profile, projected, isOpen, projectedSearch = f
     if (resident.age < 6 && item.tag !== 'home') continue
     if (['work','study'].includes(exemplar.kind) && (exemplar.destination !== resident.work || projected.jobMinutes > 320)) continue
     if (resident.medicalLeaveDay > Math.floor(projected.time / 1440) && ['work','study'].includes(exemplar.kind)) continue
+    // All duration variants share these eligibility checks. Apply them before the continuation quota.
+    if (!canUse(exemplar)) continue
     const value = motivation(item.requirement, profile, projected)
     if (value === null || !isOpen(exemplar.destination, projected.time)) continue
     if (projectedSearch) {

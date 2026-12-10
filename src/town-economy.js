@@ -1,7 +1,7 @@
 import { districts, places } from './world-data.js'
 import { DAY_MINUTES } from './demographic-rates.js'
 import { availableUtility, drawUtility, generationConnection } from './utility-network.js'
-import { fiberWorksites, foodProcessors, foodVolume, foodStorageCapacity, foodWorksites, foodWorkStatus, runFiberProduction, runFoodProduction } from './food-chain.js'
+import { fiberWorksites, foodInspectionFloor, foodProcessors, foodVolume, foodStorageCapacity, foodWorksites, foodWorkStatus, runFiberProduction, runFoodProduction } from './food-chain.js'
 import { availableStock, resources, withdraw } from './town-materials.js'
 import { factories, industrialDemand, industryStock, isIndustryWork, runIndustry, useGoods } from './urban-industry.js'
 import { chargeRoom, generationRate, powerPlants, powerPotential, registerGeneration, riverCapacity, storageLimits, treatWastewater } from './urban-utilities.js'
@@ -94,9 +94,14 @@ export function maintainFacility(state, person, minutes) {
   if (!facility?.active || !(person.kind === 'worker' || person.kind === 'owner')) return minutes
   const priority = productionSites.includes(person.work) || priorityMaintenance.has(places[person.work].service)
   const usableParts = industryStock(state, person.work, 'parts')
-  const maintenanceRate = 0.0025
-  const upkeep = Math.max(0, Math.min((priority ? 82 : 74) - facility.condition,
-    minutes * (priority ? 0.13 : 0.05) * maintenanceRate, usableParts / 0.26))
+  const inspection = foodInspectionFloor(person.work)
+  const corrective = inspection > 0 && facility.condition < inspection + 5
+  const maintenanceRate = corrective ? 0.005 : 0.0025
+  const correctiveShare = Math.max(0, (65 - facility.condition) / 60)
+  const share = corrective ? 1 : priority ? Math.min(0.48, 0.13 + correctiveShare) : Math.min(0.24, 0.05 + correctiveShare * 0.45)
+  const target = corrective ? inspection + 5 : priority ? 82 : 74
+  const upkeep = Math.max(0, Math.min(target - facility.condition,
+    minutes * share * maintenanceRate, usableParts / 0.26))
   if (upkeep > 0) {
     const units = useGoods(state, person.work, 'parts', upkeep * 0.26)
     facility.condition += upkeep
@@ -107,7 +112,9 @@ export function maintainFacility(state, person, minutes) {
 
 export function runProduction(state, person, minutes, minuteOfDay, materialDemand) {
   const economy = state.urban.economy
-  const productiveMinutes = maintainFacility(state, person, minutes) * (0.49 + state.urban.assets[person.work].condition * 0.0051)
+  const facility = state.urban.assets[person.work]
+  if (!facility?.active || !(minutes > 0)) return
+  const productiveMinutes = maintainFacility(state, person, minutes) * (0.49 + facility.condition * 0.0051)
   const weather = state.urban.weather
   const outdoors = Math.max(0, 1 - weather.severity * 0.77)
   const at = person.work
@@ -116,6 +123,7 @@ export function runProduction(state, person, minutes, minuteOfDay, materialDeman
   if (at === harborId) return runHarborShift(state, person, productiveMinutes, time)
   if (at === 'server_room') return runServerShift(state, person, productiveMinutes, time)
   if (foodWorksites.includes(at)) {
+    if (facility.condition < foodInspectionFloor(at)) return
     runFoodProduction(state, person, productiveMinutes)
     return
   }
@@ -143,31 +151,37 @@ export function runProduction(state, person, minutes, minuteOfDay, materialDeman
   }
   switch (at) {
     case 'river_intake': {
-      const amount = Math.min(riverCapacity.raw - river.raw, 3.35 * river.flow * (1 - river.turbidity * 0.34) * productiveMinutes,
-        availableUtility(state, 'power', at) / 0.045)
-      drawUtility(state, 'power', at, amount * 0.045)
-      river.raw += amount
-      river.pumped += amount
+      const amount = Math.min(riverCapacity.raw - river.raw, river.watershed.reach,
+        3.35 * river.flow * (1 - river.turbidity * 0.34) * productiveMinutes, availableUtility(state, 'power', at) / 0.045)
+      if (amount <= 0) break
+      const pumped = Math.min(amount, drawUtility(state, 'power', at, amount * 0.045) / 0.045)
+      river.watershed.reach -= pumped
+      river.raw += pumped
+      river.pumped += pumped
       break
     }
     case 'well_north': {
       if (river.raw > 420 && weather.severity < 0.62) break
       const amount = Math.min(riverCapacity.raw - river.raw, river.well, productiveMinutes * 0.74, availableUtility(state, 'power', at) / 0.12)
-      drawUtility(state, 'power', at, amount * 0.12)
-      river.well -= amount
-      river.raw += amount
+      if (amount <= 0) break
+      const pumped = Math.min(amount, drawUtility(state, 'power', at, amount * 0.12) / 0.12)
+      river.well -= pumped
+      river.raw += pumped
+      river.watershed.wellPumped += pumped
       break
     }
     case 'waterworks': {
       const amount = produce(state, person, 'water', waterRate * (1 - river.turbidity * 0.30), productiveMinutes,
         { power: 0.20 + river.turbidity * 0.045 }, river.raw * 0.94)
-      river.raw -= amount / 0.94
+      const input = Math.min(river.raw, amount / 0.94)
+      river.raw -= input
+      river.potableLoss += input - amount
       break
     }
     case 'wastewater_plant': {
       const amount = Math.min(river.sewage, productiveMinutes * 1.10, availableUtility(state, 'power', at) / 0.08)
-      drawUtility(state, 'power', at, amount * 0.08)
-      treatWastewater(state, amount)
+      const powered = drawUtility(state, 'power', at, amount * 0.08) / 0.08
+      treatWastewater(state, powered)
       break
     }
     case 'forestry_west':
@@ -210,7 +224,9 @@ export function utilityOutput(state, kind, place = kind === 'water' ? 'waterwork
 export function productionShift(state, workplace) {
   if (workplace === harborId) {
     const order = state.urban.harbor.order
-    return { label: '处理船单与港务交接', bonus: order ? 126 : 102, source: order ? `${order.vessel}的查验与装卸班次` : '港口备货和进港值班' }
+    const waiting = order ? Math.max(0, state.time - order.eta) : 0
+    return { label: '处理船单与港务交接', bonus: waiting ? 168 + Math.min(58, waiting / 12) : order ? 126 : 102,
+      source: waiting ? `${order.vessel}已候泊，需查验与装卸人员到岗` : order ? `${order.vessel}的查验与装卸班次` : '港口备货和进港值班' }
   }
   if (workplace === 'server_room') return { label: '巡检机柜、冷却与不间断电源', bonus: 30, source: '机房运行和计算任务' }
   if (fiberWorksites.includes(workplace)) return { label: workplace === 'flax_farm' ? '收割和梳理亚麻纤维' : '喂养羊群并分拣羊毛', bonus: 28, source: '纺织原料供给班次' }
@@ -220,6 +236,9 @@ export function productionShift(state, workplace) {
   }
   if (foodWorksites.includes(workplace)) {
     const { needs } = foodWorkStatus(state, workplace)
+    if (state.urban.assets[workplace].condition < foodInspectionFloor(workplace)) {
+      return { label: '停机检修并准备复验', bonus: 53, source: '设备低于食品质检线，合格后才能恢复生产' }
+    }
     const short = foodVolume(state, workplace) < foodStorageCapacity(workplace, state) * 0.57
     return { label: workplace === 'feed_mill' ? '加工养殖饲料' : foodProcessors.includes(workplace) ? '完成当班食品加工' : '进行田间或养殖班次',
       bonus: needs.length ? 6 : short ? 44 : 13, source: needs.length ? `当前待补 ${needs.join('、')}` : '本地食品生产计划' }

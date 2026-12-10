@@ -2,6 +2,10 @@ const SAVE_KEY = 'songfeng-town:world:v2'
 const STORE = 'world'
 let database
 
+function citySnapshot(value) {
+  return value?.kind === 'songfeng.region' ? value.towns?.songfeng ?? null : value
+}
+
 function openStorage() {
   if (!globalThis.indexedDB) return Promise.resolve(null)
   if (!database) {
@@ -27,10 +31,10 @@ export async function loadTown() {
       request.onsuccess = () => resolve(request.result)
       request.onerror = () => resolve(null)
     })
-    if (value) return value
+    if (value) return citySnapshot(value)
   }
   try {
-    return JSON.parse(localStorage.getItem(SAVE_KEY) || 'null')
+    return citySnapshot(JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'))
   } catch {
     return null
   }
@@ -49,7 +53,10 @@ export async function saveTown(snapshot) {
         resolve(false)
       }
     })
-    if (saved) return true
+    if (saved) {
+      try { localStorage.removeItem(SAVE_KEY) } catch {}
+      return true
+    }
   }
   try {
     localStorage.setItem(SAVE_KEY, JSON.stringify(snapshot))

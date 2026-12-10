@@ -15,6 +15,10 @@ const lender = 'credit'
 export const workingCapitalPolicy = Object.freeze({ mutualLimit: 105, guaranteeLimit: 180, dailyGuarantee: 36,
   dailyEssentialProcurement: 42, reserve: continuityReserve })
 const guaranteeSectors = new Set(['food', 'shops', 'industry', 'materials', 'freight'])
+const charteredPlants = ['spinning_mill', 'weaving_mill', 'garment_factory', 'furniture_works', 'tech_factory', 'vehicle_factory',
+  'device_plant', 'precision_works', 'tech_company']
+const enterprisePrefix = 'enterprise/'
+const enterpriseSite = account => typeof account === 'string' && account.startsWith(enterprisePrefix) ? account.slice(enterprisePrefix.length) : null
 const accountNames = { treasury: '镇库', food: '农食合作社', shops: '零售合作社', industry: '制造合作社', materials: '建材与工程合作社',
   freight: '货运合作社', mobility: '车辆服务合作社', credit: '流动资金互助金', [outsideAccount]: '外港结算账户' }
 const startingFunds = { food: 1250, shops: 1550, industry: 1550, materials: 1150, freight: 1400, mobility: 850, credit: 900 }
@@ -24,17 +28,19 @@ const salePrices = { ore: 0.23, stone: 0.19, timber: 0.24, steel: 0.47, concrete
   textiles: 0.09, reclaimed_fiber: 0.24, parts: 0.62, circuits: 0.70, vehicles: 53,
   medkits: 0.29, pharma_inputs: 0.30, medicines: 0.42, devices: 1.65, compost: 0.08, scrap: 0.10,
   crude_oil: 0.52, noble_concentrate: 0.86, polymer: 0.83, metal_precise: 1.13, precision_modules: 2.4, firmware: 1.61 }
-const cargoAccount = (place, item) => item === 'food' && places[place]?.foodWarehouse ? 'food' : operatingAccount(place)
-const wholesalePrice = (item, origin) => item === 'food' ? cargoAccount(origin, item) === 'food' ? 0.046 : 0.053 : salePrices[item] ?? 0.034
+const cargoAccount = (state, place, item) => item === 'food' && places[place]?.foodWarehouse ? 'food' : operatingAccount(place, state)
+const wholesalePrice = (state, item, origin) => item === 'food' ? cargoAccount(state, origin, item) === 'food' ? 0.046 : 0.053 : salePrices[item] ?? 0.034
 const freightRate = (item, source, buyer) => item === 'food' && source === buyer ? 0 : 0.16
 const vehicleOrderingReserve = 95
 
 export function createFinance() {
   return { days: [], ledger: { accounts: { ...startingFunds, [outsideAccount]: outsideOpening }, entries: [], receipts: {}, lastByKind: {}, totals: {}, usage: {}, debt: {},
-    guarantees: {}, continuityDay: null, wagesDue: {}, wageClaims: {}, saleDay: {}, sequence: 0, opening: null } }
+    guarantees: {}, continuityDay: null, wagesDue: {}, wageClaims: {}, estateWages: {}, saleDay: {}, enterprises: {}, sequence: 0, opening: null } }
 }
 
-export function operatingAccount(id) {
+export function operatingAccount(id, state) {
+  const company = state?.urban.finance.ledger.enterprises?.[id]
+  if (company) return company.account
   const service = places[id]?.service
   if (id === 'car_dealer') return 'mobility'
   if (service === 'pharmacy' || publicServices.has(service) || publicUtilities.has(service)) return treasury
@@ -67,7 +73,9 @@ function balanceOf(state, holder) {
 }
 
 function holderLabel(holder) {
-  return typeof holder === 'string' ? accountNames[holder] : holder.name
+  if (typeof holder !== 'string') return holder.name
+  const site = enterpriseSite(holder)
+  return site ? places[site].name : accountNames[holder]
 }
 
 function moveBalance(state, holder, amount, category) {
@@ -95,6 +103,12 @@ function recordMove(state, kind, from, to, paid, detail = {}) {
   const total = book.totals[kind] ??= { count: 0, amount: 0 }
   total.count++
   total.amount = money(total.amount + paid)
+  if (paid) {
+    const buyer = book.enterprises?.[enterpriseSite(from)]
+    const seller = book.enterprises?.[enterpriseSite(to)]
+    if (buyer) buyer.outflow = money(buyer.outflow + (detail.gross ?? paid))
+    if (seller) seller.inflow = money(seller.inflow + paid)
+  }
   return row
 }
 
@@ -111,10 +125,14 @@ function transfer(state, from, to, requested, kind, detail = {}, account = from 
 function borrowForSettlement(state, account, wanted, guarantee = false, detail = {}) {
   if (account === treasury || balanceOf(state, account) >= wanted) return
   const book = ledger(state)
+  const company = book.enterprises?.[enterpriseSite(account)]
   const debt = book.debt
   const available = availableSettlementCredit(state, account)
   const amount = transfer(state, lender, account, Math.min(available, wanted - balanceOf(state, account)), '内部周转借款', detail)
-  if (amount) debt[account] = money((debt[account] ?? 0) + amount)
+  if (amount) {
+    debt[account] = money((debt[account] ?? 0) + amount)
+    if (company) company.firstDebtDay ??= Math.floor(state.time / DAY_MINUTES)
+  }
   if (!guarantee || balanceOf(state, account) >= wanted) return
   const approved = Math.min(guaranteeCapacity(state, account), wanted - balanceOf(state, account))
   const funded = transfer(state, treasury, account, approved, '保供周转借款', detail)
@@ -123,12 +141,17 @@ function borrowForSettlement(state, account, wanted, guarantee = false, detail =
     balances[account] = money((balances[account] ?? 0) + funded)
     const day = continuityActivity(state)
     day.lent = money(day.lent + funded)
+    if (company) company.firstDebtDay ??= Math.floor(state.time / DAY_MINUTES)
   }
 }
 
 function availableSettlementCredit(state, account) {
   if (typeof account !== 'string' || account === treasury) return 0
-  return Math.min(balanceOf(state, lender), Math.max(0, workingCapitalPolicy.mutualLimit - (ledger(state).debt[account] ?? 0)))
+  const book = ledger(state)
+  const company = book.enterprises?.[enterpriseSite(account)]
+  if (company && company.status !== 'operating') return 0
+  const limit = company ? 42 : workingCapitalPolicy.mutualLimit
+  return Math.min(balanceOf(state, lender), Math.max(0, limit - (book.debt[account] ?? 0)))
 }
 
 function continuityActivity(state, create = true) {
@@ -140,14 +163,16 @@ function continuityActivity(state, create = true) {
 }
 
 function guaranteeCapacity(state, account) {
-  if (!guaranteeSectors.has(account)) return 0
+  const company = ledger(state).enterprises?.[enterpriseSite(account)]
+  if (!guaranteeSectors.has(account) && !company) return 0
+  if (company?.status === 'exited') return 0
   const used = continuityActivity(state, false)?.lent ?? 0
   return Math.max(0, Math.min(balanceOf(state, treasury) - continuityReserve, workingCapitalPolicy.dailyGuarantee - used,
-    workingCapitalPolicy.guaranteeLimit - (ledger(state).guarantees?.[account] ?? 0)))
+    (company ? 55 : workingCapitalPolicy.guaranteeLimit) - (ledger(state).guarantees?.[account] ?? 0)))
 }
 
 export function essentialPurchaseCapacity(state, from, to, item, requested) {
-  const unit = wholesalePrice(item, from) * (1 + freightRate(item, cargoAccount(from, item), treasury))
+  const unit = wholesalePrice(state, item, from) * (1 + freightRate(item, cargoAccount(state, from, item), treasury))
   const spent = continuityActivity(state, false)?.purchased ?? 0
   const available = Math.max(0, Math.min(balanceOf(state, treasury) - continuityReserve,
     workingCapitalPolicy.dailyEssentialProcurement - spent))
@@ -162,6 +187,8 @@ function repaySettlementCredit(state, account, receipts, detail = {}) {
   const guaranteed = book.guarantees?.[account] ?? 0
   const repaid = transfer(state, account, treasury, Math.min(guaranteed, receipts - returned), '归还保供周转借款', detail, 'refunds')
   if (repaid) book.guarantees[account] = money(guaranteed - repaid)
+  const company = book.enterprises?.[enterpriseSite(account)]
+  if (company && !book.debt[account] && !book.guarantees[account]) company.firstDebtDay = null
 }
 
 export function bookHarborCargo(state, manifest, units, worker, price) {
@@ -179,12 +206,14 @@ export function bookHarborCargo(state, manifest, units, worker, price) {
 
 function coveredPayroll(state, place) {
   const sector = operatingAccount(place)
-  return (['food', 'industry', 'materials', 'freight'].includes(sector) || sector === 'shops' && places[place]?.service === 'market')
+  return !places[place]?.privateLot && (['food', 'industry', 'materials', 'freight'].includes(sector) || sector === 'shops' && places[place]?.service === 'market')
     && state.urban.budget > continuityReserve
 }
 
 export function hiringFunds(state, place, reserved = 0) {
-  const sector = operatingAccount(place)
+  const company = ledger(state).enterprises?.[place]
+  if (company?.status === 'exited' || company?.status === 'workout' && !coveredPayroll(state, place)) return false
+  const sector = operatingAccount(place, state)
   return balanceOf(state, sector) + (coveredPayroll(state, place) ? Math.min(8, state.urban.budget - continuityReserve) : 0) >= 0.65 + reserved * 0.65
 }
 
@@ -235,8 +264,14 @@ function setWageClaims(state, person, claims) {
 
 function settleWage(state, person, place, business, owed, earned, minutes = 0) {
   const category = business ? 'business' : 'wages'
-  const sector = operatingAccount(place)
+  const sector = operatingAccount(place, state)
   const book = ledger(state)
+  if (places[place]?.privateLot && book.enterprises?.[place] && owed > balanceOf(state, sector)) {
+    const ownerId = state.urban.assets[place].ownerId
+    const owner = ownerId && state.residents.find(resident => resident.id === ownerId)
+    if (owner) transfer(state, owner, sector, Math.min(owed - balanceOf(state, sector), Math.max(0, owner.career.savings - 18)),
+      '经营者补足应付工资', { place, residentId: person.id })
+  }
   if (earned > 0 && coveredPayroll(state, place) && owed > balanceOf(state, sector)) {
     const covered = Math.min(owed - balanceOf(state, sector), earned, state.urban.budget - continuityReserve)
     transfer(state, treasury, sector, covered, '保供岗位工资垫付', { place, residentId: person.id })
@@ -295,7 +330,7 @@ export function spendTownFunds(state, account, requested, recipient = 'materials
 
 export function householdPurchase(state, person, place, price, item, units, recipientId = person.id) {
   const kind = item === '公交车票' ? '乘车付费' : '居民购买'
-  const amount = transfer(state, person, operatingAccount(place), price, kind, { place, item, units, residentId: person.id, recipientId })
+  const amount = transfer(state, person, operatingAccount(place, state), price, kind, { place, item, units, residentId: person.id, recipientId })
   const book = ledger(state)
   book.saleDay[place] = money((book.saleDay[place] ?? 0) + amount)
   return amount
@@ -303,14 +338,14 @@ export function householdPurchase(state, person, place, price, item, units, reci
 
 export function recordConsignment(state, from, to, item, units, driver) {
   const kind = item === 'food' ? '食品代销签收' : item === 'essentials' ? '日用品代销签收' : '民生商品代销签收'
-  recordMove(state, kind, cargoAccount(from, item), cargoAccount(to, item), 0,
+  recordMove(state, kind, cargoAccount(state, from, item), cargoAccount(state, to, item), 0,
     { place: to, origin: from, units, item, residentId: driver.id, driver: driver.name })
 }
 
 export function settleConsignment(state, person, place, origin, item, gross, units) {
   if (gross <= 0) return
-  const seller = cargoAccount(place, item)
-  const supplier = cargoAccount(origin, item)
+  const seller = cargoAccount(state, place, item)
+  const supplier = cargoAccount(state, origin, item)
   const detail = { place, origin, item, units, residentId: person.id }
   const paid = transfer(state, seller, supplier, gross * (item === 'food' ? 0.74 : 0.78), item === 'food' ? '食品代销回款' : '日用品代销回款', detail)
   const freight = transfer(state, seller, 'freight', gross * (item === 'food' ? 0.12 : 0.06), item === 'food' ? '冷链配送分账' : '日用品配送分账', detail)
@@ -319,9 +354,9 @@ export function settleConsignment(state, person, place, origin, item, gross, uni
 }
 
 export function wholesaleCapacity(state, from, to, item, requested, customer, quoteOnly = false, guarantee = false) {
-  const buyer = customer ?? cargoAccount(to, item)
-  const source = cargoAccount(from, item)
-  const price = wholesalePrice(item, from)
+  const buyer = customer ?? cargoAccount(state, to, item)
+  const source = cargoAccount(state, from, item)
+  const price = wholesalePrice(state, item, from)
   const unit = (buyer === source ? 0 : price) + (buyer === 'freight' ? 0 : price * freightRate(item, source, buyer))
   if (!unit) return requested
   if (buyer === 'mobility' && item === 'vehicles') {
@@ -336,10 +371,10 @@ export function wholesaleCapacity(state, from, to, item, requested, customer, qu
 }
 
 export function settleWholesale(state, from, to, item, units, driver, customer) {
-  const buyer = customer ?? cargoAccount(to, item)
-  const source = cargoAccount(from, item)
+  const buyer = customer ?? cargoAccount(state, to, item)
+  const source = cargoAccount(state, from, item)
   const meta = { place: to, origin: from, item, units, residentId: driver?.id, driver: driver?.name, projectId: customer?.id }
-  const goods = units * wholesalePrice(item, from)
+  const goods = units * wholesalePrice(state, item, from)
   let received = 0
   if (source === buyer) recordMove(state, '合作社内部划拨', buyer, source, 0, meta)
   else {
@@ -366,7 +401,7 @@ export function payProjectWork(state, project, person, minutes) {
   accrued.minutes += minutes
   const payable = Math.floor(accrued.amount * 100 + 0.00001) / 100
   if (payable <= 0) return 0
-  const paid = transfer(state, project, operatingAccount(person.work), payable, '工地劳务结算',
+  const paid = transfer(state, project, operatingAccount(person.work, state), payable, '工地劳务结算',
     { place: project.place, projectId: project.id, residentId: person.id, minutes: accrued.minutes })
   accrued.amount = Math.max(0, accrued.amount - paid)
   accrued.minutes = 0
@@ -412,6 +447,7 @@ function settleCivicLevy(state, families) {
 
 export function settleHouseholdServices(state) {
   const book = ledger(state)
+  settleEstateWages(state, book.estateWages ?? {})
   const households = {}
   for (const resident of state.residents) {
     if (resident.age >= 18) (households[resident.home] ??= []).push(resident)
@@ -428,7 +464,7 @@ export function settleHouseholdServices(state) {
         if (paid) person.provisions.lastHomeBill = { time: state.time, place: id, paid, water: amounts.water / residents.length, power: amounts.power / residents.length }
       }
     } else if (places[id]?.service && charge > 0.005) {
-      const account = operatingAccount(id)
+      const account = operatingAccount(id, state)
       borrowForSettlement(state, account, charge)
       transfer(state, account, treasury, charge, '经营水电费', { place: id, ...amounts })
     }
@@ -438,12 +474,13 @@ export function settleHouseholdServices(state) {
     repaySettlementCredit(state, account, Math.max(0, balanceOf(state, account) - 55) * 0.09)
   }
   if (Math.floor(state.time / DAY_MINUTES) % 30 === 0) {
+    settleEnterprises(state)
     const families = Object.values(households).flat()
     for (const account of Object.keys(startingFunds).filter(id => id !== lender)) {
       const reserve = Math.max(275, startingFunds[account] * 0.64)
       const excess = Math.max(0, balanceOf(state, account) - reserve - (book.debt[account] ?? 0) - (book.guarantees?.[account] ?? 0))
       const members = state.residents.filter(person => person.career.lastPay && state.time - person.career.lastPay.time <= DAY_MINUTES * 42
-        && operatingAccount(person.career.lastPay.place) === account)
+        && operatingAccount(person.career.lastPay.place, state) === account)
       const share = money(Math.min(16, excess * 0.42 / Math.max(1, members.length)))
       if (share < 0.12) continue
       for (const person of members) {
@@ -469,10 +506,117 @@ export function clearDailySales(state) {
   ledger(state).saleDay = {}
 }
 
+export function openEnterprise(state, place, owner) {
+  const book = ledger(state)
+  const companies = (book.enterprises ??= {})
+  if (companies[place] && companies[place].status !== 'exited') return companies[place]
+  const account = enterprisePrefix + place
+  if (!companies[place] && Object.values(book.wageClaims ?? {}).some(claims => claims[place]?.amount > 0)) return null
+  const sponsor = owner ?? operatingAccount(place)
+  const funds = Math.min(46, Math.max(0, balanceOf(state, sponsor) - (owner ? 9 : 340)))
+  if (funds < 12) return null
+  const prior = companies[place]
+  if (prior && (book.debt[account] || book.guarantees[account])) return null
+  const company = { account, status: 'operating', opened: Math.floor(state.time / DAY_MINUTES), firstDebtDay: null,
+    bookValue: Math.round(places[place].width * places[place].depth * 0.8), depreciation: 0, inflow: 0, outflow: 0, arrearsPeriods: 0, reviews: [] }
+  companies[place] = company
+  transfer(state, sponsor, account, funds, '企业实缴资本', { place, residentId: owner?.id })
+  return company
+}
+
+function enterpriseDividend(state, place, company) {
+  const previous = company.reviews[0]
+  if (!previous || company.status !== 'operating') return 0
+  const { account } = company
+  const book = ledger(state)
+  const debt = (book.debt[account] ?? 0) + (book.guarantees[account] ?? 0)
+  const reserve = Math.max(48, (company.outflow - (previous.outflow ?? 0)) * 1.28) + debt
+  const distribution = money(Math.max(0, balanceOf(state, account) - reserve) * 0.62)
+  if (distribution < 1) return 0
+  const owner = state.residents.find(person => person.id === state.urban.assets[place].ownerId)
+  const memberCoop = owner ?? operatingAccount(place)
+  const workers = state.residents.filter(person => person.career.lastPay?.place === place && state.time - person.career.lastPay.time <= 33 * DAY_MINUTES)
+  const tax = transfer(state, account, treasury, distribution * taxRates.business, '企业盈余分红税', { place }, 'business')
+  const net = distribution - tax
+  const pool = workers.length ? net * 0.60 : net
+  let distributed = transfer(state, account, memberCoop, pool, '股东取得经营盈余', { place, residentId: owner?.id })
+  const share = money((net - pool) / Math.max(1, workers.length))
+  for (const person of workers) {
+    const paid = transfer(state, account, person, share, '职工按实际出工分享企业盈余', { place, residentId: person.id })
+    if (paid) person.career.lastDividend = { time: state.time, paid, tax: 0, account: places[place].name }
+    distributed += paid
+  }
+  return money(distributed)
+}
+
+function settleEnterprises(state) {
+  const book = ledger(state)
+  const day = Math.floor(state.time / DAY_MINUTES)
+  for (const place of charteredPlants) {
+    if (!book.enterprises?.[place] && state.urban.assets[place].active) openEnterprise(state, place)
+  }
+  for (const [place, company] of Object.entries(book.enterprises ?? {})) {
+    if (company.status === 'exited' || company.reviews[0]?.day === day) continue
+    const { account } = company
+    const principal = (book.debt[account] ?? 0) + (book.guarantees[account] ?? 0)
+    const due = company.firstDebtDay != null && day - company.firstDebtDay >= 120
+    const paid = Math.max(0, balanceOf(state, account) - 18) * 0.23
+    if (principal > 0 && paid > 0) repaySettlementCredit(state, account, paid, { place })
+    company.arrearsPeriods = due && principal >= 8 && balanceOf(state, account) < 7 ? company.arrearsPeriods + 1 : 0
+    const depreciation = money(company.bookValue * 0.006)
+    company.bookValue = money(company.bookValue - depreciation)
+    company.depreciation = money(company.depreciation + depreciation)
+    if (company.arrearsPeriods >= 2) company.status = 'workout'
+    else if (company.status === 'workout' && balanceOf(state, account) >= 24) company.status = 'operating'
+    if (company.arrearsPeriods >= 4 && places[place].privateLot) {
+      company.status = 'exited'
+      state.urban.assets[place].active = false
+      state.urban.revision++
+      repaySettlementCredit(state, account, balanceOf(state, account), { place })
+      recordMove(state, '企业退出并保留债权', account, lender, 0, { place })
+    }
+    const dividends = enterpriseDividend(state, place, company)
+    company.reviews.unshift({ day, balance: balanceOf(state, account), principal, depreciation, dividends,
+      inflow: company.inflow, outflow: company.outflow, status: company.status })
+    if (company.reviews.length > 12) company.reviews.pop()
+  }
+}
+
+function settleEstateWages(state, claims) {
+  if (!Object.keys(claims).length) return
+  const living = new Map(state.residents.map(person => [person.id, person]))
+  for (const [id, claim] of Object.entries(claims)) {
+    if (!places[claim.place]) continue
+    const heir = living.get(claim.heirId)
+    const employer = operatingAccount(claim.place, state)
+    if (heir) {
+      claim.amount = settleWage(state, heir, claim.place, claim.business, claim.amount, 0).due
+    } else if (employer !== treasury) {
+      const amount = transfer(state, employer, treasury, claim.amount, '无继承人工资遗产结清', { place: claim.place })
+      claim.amount = money(claim.amount - amount)
+    } else {
+      recordMove(state, '无继承人市政工资债权抵销', treasury, treasury, 0, { place: claim.place, settled: claim.amount })
+      claim.amount = 0
+    }
+    if (!claim.amount) delete claims[id]
+  }
+}
+
 export function transferEstate(state, resident, heir) {
+  const book = ledger(state)
+  const claims = (book.estateWages ??= {})
+  const inherited = Object.entries(claims).filter(([, claim]) => claim.heirId === resident.id)
+  const pending = Object.entries(personWageClaims(state, resident)).map(([place, claim]) => ({ ...claim, place }))
+  for (const [id] of inherited) delete claims[id]
+  for (const { place, business, amount } of [...pending, ...inherited.map(([, claim]) => claim)]) {
+    const heirId = heir?.id ?? null
+    const id = `${heirId ?? treasury}/${place}/${business ? 'business' : 'wages'}`
+    const claim = (claims[id] ??= { heirId, place, business, amount: 0 })
+    claim.amount = money(claim.amount + amount)
+    recordMove(state, '工资债权随遗产结转', resident, heir ?? treasury, 0, { residentId: resident.id, place, due: amount })
+  }
   transfer(state, resident, heir ?? treasury, resident.career.savings, '遗产结转', { residentId: resident.id })
-  delete ledger(state).wagesDue[resident.id]
-  if (ledger(state).wageClaims) delete ledger(state).wageClaims[resident.id]
+  setWageClaims(state, resident, {})
 }
 
 export function circulationTotal(state) {
@@ -489,6 +633,9 @@ export function treasuryReport(state) {
     for (const key of treasuryKeys) recent[key] += row[key] ?? 0
   }
   recent.civicLevy = money(days.reduce((sum, row) => sum + (row.civicLevy ?? 0), 0))
-  return { days, recent, balance: state.urban.budget, today: days.find(row => row.day === today), ledger: ledger(state),
-    total: circulationTotal(state), accountNames }
+  const book = ledger(state)
+  const enterprises = Object.entries(book.enterprises ?? {}).map(([place, company]) => ({ place, ...company,
+    cash: balanceOf(state, company.account), principal: (book.debt[company.account] ?? 0) + (book.guarantees[company.account] ?? 0) }))
+  return { days, recent, balance: state.urban.budget, today: days.find(row => row.day === today), ledger: book, enterprises,
+    total: circulationTotal(state), accountNames: { ...accountNames, ...Object.fromEntries(enterprises.map(row => [row.account, places[row.place].name])) } }
 }

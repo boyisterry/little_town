@@ -1,4 +1,4 @@
-import { DAY_MINUTES as DAY } from './demographic-rates.js'
+import { DAY_MINUTES as DAY, RETIREMENT_AGE } from './demographic-rates.js'
 import { places } from './world-data.js'
 
 export const escortAge = 12
@@ -19,11 +19,37 @@ export function canTeach(person) {
     : service === 'school' && /教师|教学助理/.test(person.role))
 }
 
+export function schoolEligible(place, age) {
+  return place?.service === 'school' && age >= (place.minStudyAge ?? 6)
+}
+
+// Registration needs a reachable teacher on the roster. Actual teaching still requires a delivered shift.
+export function schoolTeacherAvailable(context, person, day) {
+  return person.age < RETIREMENT_AGE && ['worker', 'owner'].includes(person.kind) && canTeach(person)
+    && person.needs.health >= 38 && !(person.medicalLeaveDay > day)
+    && Number.isFinite(context.routeDistance(person.home, person.work))
+}
+
+export function hasSchoolHandoff(person) {
+  return Boolean(person.schoolCare?.claim) || ['walking', 'school', 'stranded'].includes(person.schoolCare?.phase)
+}
+
+export function canAttendCampus(person, campus) {
+  return person.schoolCare?.phase === 'school' ? person.schoolCare.school === campus
+    : person.age >= escortAge && !hasSchoolHandoff(person)
+}
+
 export function schoolDay(person, time, campus = person.work) {
+  if (campus !== person.work) return null
   const school = places[campus]
-  const nursery = school?.service === 'nursery'
-  if (nursery ? person.age < 3 || person.age >= 6 : school?.service !== 'school'
-    || person.kind !== 'student' || person.age < (school.minStudyAge ?? 6)) return null
+  if (school?.service === 'nursery' ? person.age < 3 || person.age >= 6
+    : person.kind !== 'student' || !schoolEligible(school, person.age)) return null
+  return campusHours(school, time)
+}
+
+function campusHours(school, time) {
+  if (!school) return null
+  const nursery = school.service === 'nursery'
   const day = Math.floor(time / DAY)
   if (day % 7 >= 5) return null
   const start = day * DAY
@@ -41,11 +67,28 @@ export function careDuty(child, time) {
   if (care?.phase === 'walking') return null
   if (care?.phase === 'stranded') return { kind: 'recover', child, place: child.location, ready: time, due: time + 30 }
   if (care?.phase === 'school') {
-    const hours = schoolDay(child, care.drop.time, care.school)
+    const hours = care.drop && campusHours(places[care.school], care.drop.time)
     return { kind: 'pickup', child, place: care.school, ready: hours?.release ?? time, due: hours?.pickupBy ?? time }
   }
   const hours = schoolDay(child, time)
   if (!hours || time >= hours.lastAdmission || care?.drop?.time >= Math.floor(time / DAY) * DAY
     || child.location !== child.home || child.mode !== 'idle') return null
   return { kind: 'drop', child, place: child.work, ready: hours.admission, due: hours.lastAdmission }
+}
+
+// Only the planning branch receives this handoff. No staff, attendance or live household claim is invented.
+export function projectSchoolHandoff(child, option, time, admitted) {
+  if (!admitted && option.escortStage !== 'drop') return child
+  const campus = admitted && option.escortStage === 'drop'
+  const stranded = admitted && option.escortSafeReturn === false
+  const schoolCare = { ...child.schoolCare, phase: campus ? 'school' : stranded ? 'stranded' : 'home',
+    claim: null, retryAt: admitted ? 0 : time + 12 }
+  if (campus) {
+    schoolCare.school = option.escortSchool
+    schoolCare.drop = { time }
+  } else if (admitted && !stranded) {
+    schoolCare.homeAt = time
+  }
+  return { ...child, schoolCare, location: campus || stranded ? option.escortSchool : child.home,
+    mode: 'idle', onRoad: false, activityKind: 'idle', activityUntil: time }
 }

@@ -1,12 +1,13 @@
-import { places, riverWest } from './world-data.js'
+import { districts, places, riverEast, riverWest } from './world-data.js'
 import { DAY_MINUTES as DAY } from './demographic-rates.js'
 
 const sensitive = Object.values(places).filter(place => place.beds || ['school', 'health', 'care', 'nursery'].includes(place.service))
-const industryRadius = { factory: 48, processing: 30, wind: 53, water: 34, hydro: 34, sewage: 43, port: 65 }
+const industryRadius = { factory: 48, processing: 30, wind: 53, water: 34, hydro: 34, sewage: 43, port: 65, quarry: 48 }
 const distances = (a, b) => Math.hypot(a.x - b.x, a.z - b.z)
 
 export function industrialLandUse(place) {
   if (place.type === 'factory') return place.service === 'food' ? 'processing' : 'factory'
+  if (place.service === 'mining') return 'quarry'
   if (place.type === 'utility' && place.service === 'water') return 'water'
   if (['wind', 'hydro', 'sewage', 'port'].includes(place.type)) return place.type
   return null
@@ -18,17 +19,26 @@ export function zoningCheck(state, id, kind) {
   const nearest = active.reduce((best, site) => !best || distances(place, site) < distances(place, best) ? site : best, null)
   const distance = nearest ? distances(place, nearest) : Infinity
   const radius = industryRadius[kind] ?? 0
-  const riverDistance = Math.abs(place.x - riverWest(place.z))
+  const riverDistance = Math.min(Math.abs(place.x - riverWest(place.z)), Math.abs(place.x - riverEast(place.z)))
   const reasons = []
   if (distance < radius) reasons.push('与住宅、学校或医疗用地的缓冲带不足')
-  if (kind === 'factory' && place.district !== 'industry') reasons.push('重型生产应进入河东产业用地')
-  if (['factory', 'processing'].includes(kind) && place.z < -120 && riverDistance < 22) reasons.push('不能占用上游水源缓冲带')
+  if (kind === 'factory' && !['industry', 'technology', 'port'].includes(place.district)) reasons.push('制造业需要产业用地')
+  if (place.landUse === 'port_industry' && place.district !== 'port') reasons.push('临港原料加工需要码头隔离区')
+  if (kind === 'quarry' && place.district !== 'ridge') reasons.push('采掘需要登记的林矿用地')
+  if (['factory', 'processing', 'quarry'].includes(kind) && place.district === 'watershed') reasons.push('上游取水区保留为水源缓冲用地')
   if (kind === 'wind' && !(['ridge', 'open_plain'].includes(place.landUse) && place.windExposure >= 1)) reasons.push('缺少开阔的高地或平原及足够风资源')
   if (kind === 'water' && (place.z > -100 || riverDistance > 40)) reasons.push('净水设施应靠近上游取水系统')
   if (kind === 'hydro' && riverDistance > 27) reasons.push('小水电站需要沿河取水和回水')
   if (kind === 'sewage' && (place.z < 80 || riverDistance > 43)) reasons.push('污水处理应布置在下游并靠近尾水排放点')
   if (kind === 'port' && (place.z < 175 || riverDistance > 69)) reasons.push('货运港口需要下游河口、岸线和进港道路')
   return { allowed: !reasons.length, reasons, radius, distance, nearest: nearest?.id }
+}
+
+const industryParcels = Object.values(places).map(site => ({ site, kind: industrialLandUse(site) })).filter(({ kind }) => kind)
+
+export function residentialSiteAllowed(state, place) {
+  return districts[place.district].housing
+    && industryParcels.every(({ site, kind }) => !state.urban.assets[site.id].active || distances(site, place) >= industryRadius[kind])
 }
 
 export function createLandUse() {
@@ -38,7 +48,7 @@ export function createLandUse() {
 function siteImpact(id) {
   const place = places[id]
   if (place.type === 'wind') return { noise: 0.40, air: 0, radius: 81 }
-  if (id === 'quarry_west') return { noise: 1.25, air: 0.80, radius: 85 }
+  if (id === 'quarry_west') return { noise: 1.25, air: 0.80, radius: 135 }
   if (id === 'workshop_east' || id === 'waste_sort') return { noise: 1.22, air: 1.03, radius: 104 }
   if (place.type === 'factory') return { noise: 0.72, air: 0.38, radius: 90 }
   if (place.service === 'logistics') return { noise: 0.64, air: 0.15, radius: 63 }
